@@ -182,11 +182,27 @@ def render() -> None:
                 )
                 if analyze_clicked:
                     progress = st.progress(0, text="Preparing video analysis…")
+                    live_alert_area = st.empty()
+                    live_warning_count = {"value": 0}
+
+                    def show_live_warning(warning: dict) -> None:
+                        live_warning_count["value"] += 1
+                        live_alert_area.warning(
+                            f"PATH A WARNING #{live_warning_count['value']} | "
+                            f"{warning['risk_level']} risk | "
+                            f"Pedestrian {warning['pedestrian_track_id']} - "
+                            f"Vehicle {warning['vehicle_track_id']} | "
+                            f"Risk score: {warning['risk_score']:.2f} | "
+                            f"TTC: {warning['ttc']:.2f}s | "
+                            f"CPA distance: {warning['d_cpa']:.2f} px"
+                        )
+
                     try:
                         result = analyze_video(
                             source_path(selected_video),
                             selected_video_id,
                             progress_callback=lambda value, text: progress.progress(value, text=text),
+                            alert_callback=show_live_warning,
                         )
                         record_analysis(selected_video_id, result)
                         st.success("Detection and tracking finished. The annotated video is saved in your library.")

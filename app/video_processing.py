@@ -405,6 +405,7 @@ def analyze_video(
     video_id: str,
     confidence: float = 0.25,
     progress_callback: Callable[[float, str], None] | None = None,
+    alert_callback: Callable[[dict], None] | None = None,
 ) -> dict:
     """Track the complete clip, save an annotated MP4, and return aggregate counts."""
     import cv2
@@ -414,6 +415,11 @@ def analyze_video(
         raise FileNotFoundError(f"Saved video was not found: {source}")
     if not 0.0 < confidence < 1.0:
         raise ValueError("Confidence must be greater than 0 and less than 1.")
+
+    # Local import prevents a circular import.
+    from app.live_alerts import IncrementalRiskEvaluator
+
+    live_evaluator = IncrementalRiskEvaluator()
 
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
@@ -461,6 +467,8 @@ def analyze_video(
             writer.write(frame)
             frames_processed += 1
 
+            frame_time = (frames_processed - 1) / fps
+            live_observations = []
             boxes = result.boxes
             if boxes is not None and len(boxes):
                 class_ids = boxes.cls.int().cpu().tolist()
@@ -503,6 +511,23 @@ def analyze_video(
                         int(track_id),
                         {"kind": "uncertain", "observations": []},
                     )["observations"].append(observation)
+
+                    live_observations.append({
+                        "track_id": int(track_id),
+                        "class_id": class_id,
+                        "time": frame_time,
+                        "x": observation["x"],
+                        "y": observation["y"],
+                    })
+
+            # Evaluate every frame, including frames with no detections.
+            frame_warnings = live_evaluator.update_frame(
+                live_observations,
+                frame_time=frame_time,
+            )
+            if alert_callback is not None:
+                for warning in frame_warnings:
+                    alert_callback(warning)
 
             if progress_callback and (
                 frames_processed % update_interval == 0
