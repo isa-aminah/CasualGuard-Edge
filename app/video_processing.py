@@ -15,12 +15,18 @@ import streamlit as st
 
 from video_library import videos_directory
 
+try:
+    from .track_classifier import classify_track
+except ImportError:
+    from track_classifier import classify_track
+
+
 MODEL_WEIGHTS = os.environ.get("CAUSALGUARD_YOLO_MODEL", "yolo26n.pt")
 PERSON_CLASS_ID = 0
 VEHICLE_CLASS_IDS = {2, 3, 5, 7}
 TRACKED_CLASS_IDS = [PERSON_CLASS_ID, *sorted(VEHICLE_CLASS_IDS)]
 _TRACKING_LOCK = threading.Lock()
-ANALYSIS_VERSION = 4
+ANALYSIS_VERSION = 5
 TTC_MAX_SECONDS = 3.0
 CPA_MAX_DISTANCE_PX = 80.0
 RISK_DISTANCE_SCALE_PX = 8.0
@@ -126,14 +132,53 @@ def _classify_track(observations: list[dict]) -> str:
 def _finalize_track_classifications(
     tracked_objects: dict[int, dict],
 ) -> tuple[set[int], set[int]]:
-    """Assign each track a final role after collecting all observations."""
+    """Classify completed tracks using XGBoost with heuristic fallback."""
 
     person_tracks = set()
     vehicle_tracks = set()
 
     for track_id, data in tracked_objects.items():
-        kind = _classify_track(data.get("observations", []))
+        observations = data.get("observations", [])
+
+        kind = "uncertain"
+        classification_method = "heuristic_fallback"
+        classification_probability = None
+        classification_probabilities = None
+        classification_error = None
+
+        # Primary classifier: trained XGBoost model.
+        try:
+            result = classify_track(observations)
+
+            predicted_label = result.get("label", "uncertain")
+
+            if predicted_label == "PEDESTRIAN":
+                kind = "pedestrian"
+            elif predicted_label == "VEHICLE":
+                kind = "vehicle"
+
+            if kind != "uncertain":
+                classification_method = "xgboost"
+                classification_probability = result.get("probability")
+                classification_probabilities = result.get("probabilities")
+
+        except Exception as exc:
+            # Keep video processing operational if model inference fails.
+            classification_error = type(exc).__name__
+
+        # Use the original detector-evidence heuristic when XGBoost
+        # is unavailable or cannot classify the completed track.
+        if kind == "uncertain":
+            kind = _classify_track(observations)
+            classification_method = "heuristic_fallback"
+
         data["kind"] = kind
+        data["classification_method"] = classification_method
+        data["classification_probability"] = classification_probability
+        data["classification_probabilities"] = classification_probabilities
+
+        if classification_error is not None:
+            data["classification_error"] = classification_error
 
         if kind == "pedestrian":
             person_tracks.add(track_id)
@@ -141,7 +186,6 @@ def _finalize_track_classifications(
             vehicle_tracks.add(track_id)
 
     return person_tracks, vehicle_tracks
-
 
 
 def _velocity_at(

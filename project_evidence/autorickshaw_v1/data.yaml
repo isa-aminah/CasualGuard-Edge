@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 1
+names: ['Auto-rickshaw']
+
+roboflow:
+  workspace: isas-workspace-qqk0y
+  project: causalguard-edge
+  version: 1
+  license: Private
+  url: https://app.roboflow.com/isas-workspace-qqk0y/causalguard-edge/1

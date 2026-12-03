@@ -75,11 +75,33 @@ def _connect() -> Iterator[sqlite3.Connection]:
             )
             """
         )
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mqtt_delivery_log (
+                video_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                delivery_status TEXT NOT NULL,
+                published_at TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (video_id, event_id)
+            )
+            """
+        )
+
         existing_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(videos)")
         }
+
         if "analysis_json" not in existing_columns:
-            connection.execute("ALTER TABLE videos ADD COLUMN analysis_json TEXT")
+            try:
+                connection.execute(
+                    "ALTER TABLE videos ADD COLUMN analysis_json TEXT"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name: analysis_json" not in str(exc).lower():
+                    raise
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS alert_reviews (
@@ -464,3 +486,185 @@ def set_alert_status(video_id: str, event_id: str, status: str) -> None:
                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
             ),
         )
+
+
+def get_mqtt_delivery(video_id: str, event_id: str) -> dict | None:
+    """Retrieve the hardware delivery record for one video event."""
+    with _connect() as connection:
+        row = connection.execute(
+            """
+            SELECT video_id, event_id, risk_level,
+                   delivery_status, published_at, updated_at
+            FROM mqtt_delivery_log
+            WHERE video_id = ? AND event_id = ?
+            """,
+            (video_id, event_id),
+        ).fetchone()
+
+    return dict(row) if row else None
+
+
+def record_mqtt_delivery(
+    video_id: str,
+    event_id: str,
+    risk_level: str,
+    delivery_status: str,
+) -> dict:
+    """Create or update the hardware delivery status for one event."""
+
+    if not video_id or not event_id:
+        raise VideoLibraryError("Video ID and event ID are required.")
+
+    if risk_level not in {"MEDIUM", "HIGH"}:
+        raise VideoLibraryError("Hardware risk level must be MEDIUM or HIGH.")
+
+    if delivery_status not in {"PENDING", "PUBLISHED", "FAILED"}:
+        raise VideoLibraryError("Invalid MQTT delivery status.")
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    published_at = now if delivery_status == "PUBLISHED" else None
+
+    with _connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO mqtt_delivery_log (
+                video_id, event_id, risk_level,
+                delivery_status, published_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(video_id, event_id) DO UPDATE SET
+                risk_level = excluded.risk_level,
+                delivery_status = excluded.delivery_status,
+                published_at = excluded.published_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                video_id,
+                event_id,
+                risk_level,
+                delivery_status,
+                published_at,
+                now,
+            ),
+        )
+
+    return get_mqtt_delivery(video_id, event_id)
+
+
+def claim_mqtt_delivery(
+    video_id: str,
+    event_id: str,
+    risk_level: str,
+    stale_after_seconds: int = 60,
+) -> bool:
+    """
+    Atomically claim an event for MQTT publishing.
+
+    Returns True if this execution acquired the claim.
+    Returns False if the event is already published or
+    another execution has a recent pending claim.
+
+    A stale PENDING claim can be retried after the timeout.
+    """
+
+    if not video_id or not event_id:
+        raise VideoLibraryError("Video ID and event ID are required.")
+
+    if risk_level not in {"MEDIUM", "HIGH"}:
+        raise VideoLibraryError("Hardware risk level must be MEDIUM or HIGH.")
+
+    if stale_after_seconds < 1:
+        raise VideoLibraryError("Stale timeout must be at least one second.")
+
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat(timespec="seconds")
+
+    with _connect() as connection:
+        # Acquire SQLite's write lock before checking the event.
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing = connection.execute(
+            """
+            SELECT delivery_status, updated_at
+            FROM mqtt_delivery_log
+            WHERE video_id = ? AND event_id = ?
+            """,
+            (video_id, event_id),
+        ).fetchone()
+
+        if existing:
+            status = existing["delivery_status"]
+
+            if status == "PUBLISHED":
+                return False
+
+            if status == "PENDING":
+                try:
+                    updated_at = datetime.fromisoformat(
+                        existing["updated_at"]
+                    )
+                    age = (now - updated_at).total_seconds()
+                except (ValueError, TypeError):
+                    age = stale_after_seconds + 1
+
+                if age < stale_after_seconds:
+                    return False
+
+        connection.execute(
+            """
+            INSERT INTO mqtt_delivery_log (
+                video_id, event_id, risk_level,
+                delivery_status, published_at, updated_at
+            )
+            VALUES (?, ?, ?, 'PENDING', NULL, ?)
+            ON CONFLICT(video_id, event_id) DO UPDATE SET
+                risk_level = excluded.risk_level,
+                delivery_status = 'PENDING',
+                published_at = NULL,
+                updated_at = excluded.updated_at
+            """,
+            (video_id, event_id, risk_level, now_text),
+        )
+
+    return True
+
+
+# ---------------------------------------------------------
+# DATABASE BACKEND SELECTOR
+# PostgreSQL is enabled only when explicitly requested.
+# SQLite remains the safe fallback.
+# ---------------------------------------------------------
+
+if os.environ.get("CAUSALGUARD_DB_BACKEND", "sqlite").lower() == "postgres":
+
+    from video_library_postgres import (
+        ALERT_STATUSES,
+        DEFAULT_ALERT_SETTINGS,
+        MAX_VIDEO_BYTES,
+        SUPPORTED_VIDEO_EXTENSIONS,
+        VideoLibraryError,
+        analysis_is_current,
+        claim_mqtt_delivery,
+        database_path,
+        delete_video,
+        get_alert_reviews,
+        get_alert_settings,
+        get_analysis,
+        get_mqtt_delivery,
+        get_video,
+        list_videos,
+        processed_path,
+        record_analysis,
+        record_mqtt_delivery,
+        save_alert_settings,
+        save_video,
+        set_alert_status,
+        source_path,
+        storage_directory,
+        videos_directory,
+    )
+
+    print("CAUSALGUARD DATABASE BACKEND: POSTGRESQL")
+
+else:
+    print("CAUSALGUARD DATABASE BACKEND: SQLITE")

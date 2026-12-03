@@ -27,3 +27,30 @@ __pycache__/
 *.db
 *.sqlite
 *.sqlite3
+
+# PostgreSQL credentials and environment files
+.env
+.env.*
+!.env.example
+
+# Generated model and experiment outputs
+models/
+runs/
+*.pt
+*.onnx
+
+# Temporary backups and debug files
+*.backup
+*.bak
+*.pre-postgres-backup
+*.pre-postgres.bak
+annotation_debug.jpg
+
+# Generated training datasets, labels, frames and experiment outputs
+training/
+
+# Preserve training documentation
+!training/ANNOTATION_TRAINING_README.md
+
+# Local autorickshaw dataset
+CAUSALGUARD-EDGE.v1-autorickshaw_dataset_v1.yolo26/

@@ -147,6 +147,60 @@ def _active_saved_video() -> dict | None:
 
 def render() -> None:
     page_header("Real-Time Near-Miss Detection", "Monitor pedestrians, vehicles and near-miss events in real time")
+
+    # --------------------------------------------------
+    # HARDWARE / MQTT CONNECTION STATUS
+    # --------------------------------------------------
+
+    mqtt_manager = st.session_state.get("mqtt_manager")
+
+    with st.container(border=True):
+        st.markdown("### ESP32 Hardware Monitoring")
+
+        if mqtt_manager is None:
+            st.warning("MQTT manager has not been initialized.")
+        else:
+            device = mqtt_manager.get_device_status()
+
+            broker_col, device_col, heartbeat_col = st.columns(3)
+
+            with broker_col:
+                st.markdown("**MQTT Broker**")
+                if device["broker_connected"]:
+                    st.success("Connected")
+                else:
+                    st.error("Disconnected")
+
+            with device_col:
+                st.markdown("**ESP32 Device**")
+                if device["device_online"]:
+                    st.success("Online")
+                else:
+                    st.warning("Offline / No heartbeat")
+
+            with heartbeat_col:
+                st.markdown("**Last Heartbeat**")
+                if device["last_seen"] is not None:
+                    from datetime import datetime
+
+                    heartbeat_time = datetime.fromtimestamp(
+                        device["last_seen"]
+                    ).strftime("%H:%M:%S")
+
+                    st.metric("Received at", heartbeat_time)
+                else:
+                    st.metric("Received at", "Not received")
+
+            if device["device_info"]:
+                with st.expander("Device information"):
+                    st.json(device["device_info"])
+
+            if device["error"]:
+                st.caption(f"MQTT diagnostic: {device['error']}")
+
+            if st.button("Refresh hardware status"):
+                st.rerun()
+
     selected_video = _active_saved_video()
     analysis = (
         selected_video.get("analysis")

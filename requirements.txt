@@ -5,3 +5,5 @@ ultralytics>=8.4.188
 opencv-python>=4.10
 lap>=0.5.12
 imageio-ffmpeg>=0.5
+
+psycopg[binary]>=3.2,<4

@@ -60,3 +60,38 @@ automatically treated as ground truth until the source video is reviewed.
 - Extract machine-learning features.
 - Compare XGBoost, Random Forest and SVM.
 - Evaluate using held-out videos.
+
+## Track 93: Manual Adjudication Update
+
+### Record
+- Video: (Brindavana) Sample 19.mp4
+- Person track ID: 93
+- Associated vehicle track: 67
+- Vehicle class: Motorcycle
+
+### Initial disagreement
+- Visual review: PEDESTRIAN
+- Reference: PEDESTRIAN
+- Corrected classification: REVIEWED_OCCUPANT
+
+### Adjudication
+The original video was inspected at frames 71, 80, 90, 97, 105 and 108.
+Visual inspection confirmed that the person was riding/occupying a motorcycle,
+rather than being an independent pedestrian.
+
+### Final decision
+- Manual label: OCCUPANT
+- Reference label: OCCUPANT
+- Classification status: REVIEWED_OCCUPANT
+- Analytical category: Vehicle
+
+### Verification
+- Duplicate annotation records: 0
+- Visual/reference disagreements: 0
+- Corrected/reference disagreements: 0
+- Reviewed records: 20
+- Occupants: 10
+- Pedestrians: 6
+- Uncertain: 4
+
+The original CSV files were backed up before correction.
