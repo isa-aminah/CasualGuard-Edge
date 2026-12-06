@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 from html import escape
 
 import plotly.graph_objects as go
@@ -63,6 +65,197 @@ def event_selector() -> tuple[str | None, dict | None]:
     selected_id = labels[selected_label]
     set_active_event(selected_id)
     return selected_id, events[selected_id]
+
+
+def episode_selector(
+    video_id: str | None,
+    event_id: str | None,
+    event: dict | None,
+) -> dict | None:
+    """Select a persisted episode while sharing its ID across analysis pages."""
+    from active_video import get_active_episode, set_active_episode
+    from app.interaction_identity import interaction_id as make_interaction_id
+    from video_library import list_episodes_for_interaction
+
+    if not video_id or not event_id or not isinstance(event, dict):
+        set_active_episode(None)
+        return None
+    try:
+        pedestrian_id = int(event["pedestrian_track_id"])
+        vehicle_id = int(event["vehicle_track_id"])
+        pair_id = event.get("interaction_id") or make_interaction_id(
+            video_id, pedestrian_id, vehicle_id
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        set_active_episode(None)
+        st.info("This legacy interaction has no track-pair identity for episode lookup.")
+        return None
+
+    episodes = list_episodes_for_interaction(video_id, str(pair_id))
+    if not episodes:
+        set_active_episode(None)
+        st.info(
+            "No persisted episode is associated with this interaction. Legacy pair-level "
+            "events remain available above; episode diagnostics require a saved episode."
+        )
+        return None
+
+    episode_map = {str(row["episode_id"]): row for row in episodes}
+    active_episode_id = get_active_episode()
+    if active_episode_id not in episode_map:
+        active_episode_id = str(episodes[0]["episode_id"])
+    labels = {}
+    for episode_id, row in episode_map.items():
+        lifecycle = row.get("completion_state") or "UNKNOWN"
+        start_frame = row.get("start_frame", "?")
+        end_frame = row.get("end_frame")
+        bounds = f"frames {start_frame}–{end_frame}" if end_frame is not None else f"from frame {start_frame}"
+        labels[f"{episode_id} · {bounds} · {lifecycle}"] = episode_id
+    option_labels = list(labels)
+    active_label = next(label for label in option_labels if labels[label] == active_episode_id)
+    selection_hash = hashlib.sha1(
+        f"{video_id}|{pair_id}".encode("utf-8")
+    ).hexdigest()[:12]
+    widget_key = f"selected_episode_{selection_hash}"
+    if widget_key in st.session_state and st.session_state[widget_key] not in labels:
+        del st.session_state[widget_key]
+    selected_label = st.selectbox(
+        "Select near-miss episode",
+        option_labels,
+        index=option_labels.index(active_label),
+        key=widget_key,
+        help="The same episode selection is used on Causal Analysis and Counterfactual Analysis.",
+    )
+    selected_id = labels[selected_label]
+    set_active_episode(selected_id)
+    return episode_map[selected_id]
+
+
+def episode_assessment_explorer(video_id: str | None) -> None:
+    """Render persisted episode assessments separately from pair-level events."""
+    from active_video import get_active_episode, set_active_episode
+    from video_library import list_episode_assessment_explorer
+
+    st.markdown("### Episode Final Assessments")
+    st.caption(
+        "Live Path A warnings are provisional observations shown during processing. "
+        "This section shows final assessments persisted after trajectory analysis."
+    )
+    if not video_id:
+        st.info("Select a saved video to browse its episode assessments.")
+        return
+
+    episodes = list_episode_assessment_explorer(video_id)
+    if not episodes:
+        set_active_episode(None)
+        st.info(
+            "No persisted episodes are available for this video. Pair-level events "
+            "remain available in the Interaction Event Explorer above."
+        )
+        return
+
+    episode_map = {str(row["episode_id"]): row for row in episodes}
+    active_episode_id = get_active_episode()
+    if active_episode_id not in episode_map:
+        if active_episode_id is not None:
+            set_active_episode(None)
+        active_episode_id = None
+
+    widget_key = f"event_explorer_episode_assessment_{video_id}"
+    if active_episode_id is None and widget_key in st.session_state:
+        del st.session_state[widget_key]
+    labels = {None: "Choose an episode"}
+    for episode_id, row in episode_map.items():
+        end_frame = row.get("end_frame")
+        frame_range = (
+            f"frames {row.get('start_frame', '?')}–{end_frame}"
+            if end_frame is not None
+            else f"from frame {row.get('start_frame', '?')}"
+        )
+        status = row.get("assessment_status") or "NO ASSESSMENT"
+        labels[episode_id] = f"{episode_id} · {frame_range} · {status}"
+    options = [None, *episode_map]
+    selected_episode_id = st.selectbox(
+        "Select an episode assessment",
+        options=options,
+        index=(options.index(active_episode_id) if active_episode_id in options else 0),
+        format_func=lambda episode_id: labels[episode_id],
+        key=widget_key,
+        help="Episode selection is shared with Causal Analysis and Counterfactual Analysis.",
+    )
+    set_active_episode(selected_episode_id)
+    if selected_episode_id is None:
+        return
+
+    selected = episode_map[selected_episode_id]
+    status = selected.get("assessment_status")
+    with st.container(border=True):
+        if not status:
+            st.markdown("**No final assessment saved for this episode**")
+            st.caption(
+                "The episode lifecycle is persisted, but no final assessment is available. "
+                "This can occur for legacy or previously unassessed analyses."
+            )
+        else:
+            st.markdown(f"**Final episode assessment · {status}**")
+
+        st.caption(f"Interaction ID: {selected.get('interaction_id', 'Unavailable')}")
+        st.caption(f"Episode ID: {selected.get('episode_id', 'Unavailable')}")
+        start = selected.get("start_frame", "?")
+        end = selected.get("end_frame")
+        st.write(f"Episode frames: {start}–{end if end is not None else 'open'}")
+
+        metrics = selected.get("metrics") or {}
+        metric_specs = (
+            ("t_cpa", "tCPA", "s"),
+            ("ttc", "TTC", "s"),
+            ("d_cpa", "dCPA", "px"),
+            ("closing_rate", "Closing rate", "px/s"),
+            ("risk_score", "Risk score", ""),
+        )
+        visible_metrics = []
+        for key, label, unit in metric_specs:
+            value = metrics.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                visible_metrics.append((label, f"{value:.3f}{' ' + unit if unit else ''}"))
+        if visible_metrics:
+            metric_columns = st.columns(min(4, len(visible_metrics)))
+            for index, (label, value) in enumerate(visible_metrics):
+                metric_columns[index % len(metric_columns)].metric(label, value)
+        elif status:
+            st.caption("No risk metrics are available for this assessment.")
+
+        role_evidence = selected.get("role_provenance") or {}
+        if role_evidence:
+            st.markdown("**Role provenance**")
+            for role_name, evidence in role_evidence.items():
+                if not isinstance(evidence, dict):
+                    continue
+                role_label = role_name.replace("_track", "").replace("_", " ").title()
+                provenance = evidence.get("provenance") or []
+                conflicts = evidence.get("conflict_reasons") or []
+                st.write(
+                    f"{role_label}: {evidence.get('role', 'uncertain')} "
+                    f"(detector: {evidence.get('detector_role', 'unknown')}; "
+                    f"classifier: {evidence.get('classifier_role') or 'unavailable'})"
+                )
+                if provenance:
+                    st.caption("Evidence: " + ", ".join(map(str, provenance)))
+                if conflicts:
+                    st.caption("Role conflict: " + ", ".join(map(str, conflicts)))
+
+        explanation = selected.get("explanation") or {}
+        if explanation:
+            st.markdown("**Assessment explanation**")
+            if explanation.get("reason"):
+                st.write(str(explanation["reason"]).replace("_", " ").capitalize())
+            if explanation.get("qualification_policy"):
+                st.caption(f"Policy: {explanation['qualification_policy']}")
+            if explanation.get("episode_observation_count") is not None:
+                st.caption(
+                    "Synchronized in-episode observations: "
+                    f"{explanation['episode_observation_count']}"
+                )
 
 
 def status_badge(level: str) -> str:

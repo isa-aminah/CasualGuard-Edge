@@ -73,7 +73,7 @@ The separation is intended to prevent computationally intensive diagnostics from
 | Data Processing           | Pandas, NumPy       |
 | Dashboard                 | Streamlit           |
 | Data Visualisation        | Plotly              |
-| Database                  | SQLite              |
+| Database                  | PostgreSQL           |
 | Communication (planned)   | MQTT                |
 | Hardware Alerts (planned) | ESP32, LED, Speaker |
 
@@ -193,6 +193,24 @@ venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
+### Configure PostgreSQL
+
+PostgreSQL is the only application database. Before starting Streamlit, set
+`CAUSALGUARD_DATABASE_URL` or all five `CAUSALGUARD_PGHOST`,
+`CAUSALGUARD_PGPORT`, `CAUSALGUARD_PGDATABASE`, `CAUSALGUARD_PGUSER`, and
+`CAUSALGUARD_PGPASSWORD` variables. The password must come from a private
+environment or Streamlit secret; do not put credentials in source control.
+
+On startup, the application connects to PostgreSQL and applies pending,
+versioned schema migrations from `migrations/`. This initializes schema only;
+it never imports data from SQLite. If PostgreSQL cannot be reached, startup
+stops with an error and does not switch to a local database.
+
+The legacy SQLite database, if present at `data/causalguard.sqlite3`, remains
+untouched. The standalone `migrate_sqlite_to_postgres.py` utility is separate
+from startup and must only be run after reviewing its source inventory and
+obtaining approval for a data migration.
+
 ### Run the Application
 
 ```bash
@@ -210,6 +228,42 @@ http://localhost:8502
 ## 9. Testing
 
 The project includes unit tests for near-miss metrics and related calculations.
+PostgreSQL repository tests use a disposable schema and drop only that schema
+afterward. They require `CAUSALGUARD_TEST_PG=1` and explicit dedicated test
+connection settings (`CAUSALGUARD_TEST_DATABASE_URL` or all five
+`CAUSALGUARD_TEST_PGHOST`, `CAUSALGUARD_TEST_PGPORT`,
+`CAUSALGUARD_TEST_PGDATABASE`, `CAUSALGUARD_TEST_PGUSER`, and
+`CAUSALGUARD_TEST_PGPASSWORD` variables). CausalGuard integration tests require
+the database name `causalguard_test_disposable`. Test helpers never fall back
+to application environment variables or Streamlit secrets; tests skip safely
+when the explicit test configuration is absent.
+
+## 10. F5.1 MQTT and ESP32 integration status
+
+The physical ESP32 firmware is a separate Arduino project and is not currently
+present in this repository. Its planned GPIO assignments are green LED 25,
+yellow LED 26, red LED 27, and active-low buzzer 33. The Python application
+and physical ESP32 will communicate through Mosquitto using these topics:
+
+- Alerts: `causalguard/alerts`
+- Control: `causalguard/device/control`
+- Device status: `causalguard/device/status`
+
+The local software-test broker is configured at `127.0.0.1:1884` with
+anonymous access for loopback testing. The Windows LAN address is
+`192.168.0.102`; the candidate LAN broker endpoint is
+`192.168.0.102:1883` with password authentication. The Mosquitto 2.1.4
+candidate configuration passed `--test-config` with exit code 0. Windows
+Firewall permits inbound TCP 1883 from `192.168.0.0/24` on the Private
+profile.
+
+The password file is local-only and must never be committed. The broker
+restart is postponed until the Python application and ESP32 clients support
+authentication. `MQTTManager` currently has no username/password support, so
+authenticated LAN use remains pending. Physical ESP32 MQTT integration also
+remains pending. These broker, firewall, and network details describe the
+current local test setup and candidate LAN configuration; they are not
+production deployment credentials or evidence of a physical-device test.
 
 To run the near-miss metric tests:
 

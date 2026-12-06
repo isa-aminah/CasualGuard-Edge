@@ -1,57 +1,82 @@
 ﻿import json
+import argparse
 import sqlite3
-from getpass import getpass
+from pathlib import Path
 
 import psycopg
 from psycopg.types.json import Jsonb
 
 import video_library
+from video_library_postgres import _postgres_settings
+
+
+def inventory_sqlite(source_path: Path) -> dict[str, int]:
+    """Validate and count legacy SQLite records using a read-only connection."""
+    if not source_path.is_file():
+        raise FileNotFoundError(f"SQLite source database was not found: {source_path}")
+    source = sqlite3.connect(
+        f"file:{Path(source_path).resolve().as_posix()}?mode=ro", uri=True
+    )
+    source.row_factory = sqlite3.Row
+    try:
+        if source.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise RuntimeError("SQLite integrity check failed.")
+        rows = source.execute("SELECT * FROM videos ORDER BY uploaded_at").fetchall()
+        events_count = 0
+        points_count = 0
+        for row in rows:
+            data = json.loads(row["analysis_json"]) if row["analysis_json"] else {}
+            events = data.get("events", [])
+            events_count += len(events)
+            points_count += sum(
+                len(event.get(path_key) or [])
+                for event in events
+                for path_key in ("pedestrian_path", "vehicle_path")
+            )
+        return {
+            "videos": len(rows),
+            "events": events_count,
+            "trajectory_points": points_count,
+        }
+    finally:
+        source.close()
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Inventory legacy SQLite data, with optional separately approved migration."
+    )
+    parser.add_argument("--apply", action="store_true", help="copy data after an explicit confirmation")
+    args = parser.parse_args()
     source_path = video_library.database_path()
 
     print("SOURCE:", source_path)
-
-    password = getpass("PostgreSQL password for causalguard_app: ")
-
-    source = sqlite3.connect(source_path)
-    source.row_factory = sqlite3.Row
-
-    if source.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-        raise RuntimeError("SQLite integrity check failed.")
-
-    expected_videos = source.execute(
-        "SELECT COUNT(*) FROM videos"
-    ).fetchone()[0]
-
-    expected_events = 0
-    expected_points = 0
-
-    source_rows = source.execute(
-        "SELECT * FROM videos ORDER BY uploaded_at"
-    ).fetchall()
-
-    for row in source_rows:
-        data = json.loads(row["analysis_json"]) if row["analysis_json"] else {}
-        events = data.get("events", [])
-        expected_events += len(events)
-
-        for event in events:
-            expected_points += len(event.get("pedestrian_path") or [])
-            expected_points += len(event.get("vehicle_path") or [])
-
+    inventory = inventory_sqlite(source_path)
+    expected_videos = inventory["videos"]
+    expected_events = inventory["events"]
+    expected_points = inventory["trajectory_points"]
     print("Source videos:", expected_videos)
     print("Source events:", expected_events)
     print("Expected trajectory points:", expected_points)
 
-    destination = psycopg.connect(
-        host="localhost",
-        port=5432,
-        dbname="causalguard",
-        user="causalguard_app",
-        password=password,
+    if not args.apply:
+        print("DRY RUN ONLY. No PostgreSQL data was changed.")
+        print("Review this inventory and obtain approval before using --apply.")
+        return
+
+    if input("Type MIGRATE to confirm copying these records into PostgreSQL: ").strip() != "MIGRATE":
+        print("Migration cancelled. No PostgreSQL data was changed.")
+        return
+
+    source = sqlite3.connect(
+        f"file:{Path(source_path).resolve().as_posix()}?mode=ro", uri=True
     )
+    source.row_factory = sqlite3.Row
+    source_rows = source.execute(
+        "SELECT * FROM videos ORDER BY uploaded_at"
+    ).fetchall()
+
+    destination = psycopg.connect(**_postgres_settings())
 
     try:
         with destination.transaction():
@@ -68,6 +93,11 @@ def main():
                     "app_settings",
                     "causal_results",
                     "counterfactual_results",
+                    "tracked_objects",
+                    "live_risk_observations",
+                    "safety_alerts",
+                    "causal_analysis_jobs",
+                    "device_status",
                 ):
                     cur.execute(f"SELECT COUNT(*) FROM {table}")
                     count = cur.fetchone()[0]

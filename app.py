@@ -6,6 +6,7 @@ import streamlit as st
 from navigation import render_sidebar
 from style import apply_theme
 from app.mqtt_manager import MQTTManager
+from video_library import VideoLibraryError, initialize_database
 
 
 # --------------------------------------------------
@@ -30,6 +31,12 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+try:
+    initialize_database()
+except VideoLibraryError as exc:
+    st.error(f"PostgreSQL is required to start CAUSALGUARD-EDGE. {exc}")
+    st.stop()
 
 apply_theme()
 

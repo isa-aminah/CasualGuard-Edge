@@ -7,15 +7,24 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from active_video import get_active_video
-from app.components import event_selector, html_table
+from app.components import episode_selector, event_selector, html_table
 from app.video_processing import (
     CPA_MAX_DISTANCE_PX,
     TTC_MAX_SECONDS,
     qualifies_near_miss,
 )
+from app.path_b_presentation import (
+    safe_job_error as _safe_job_error,
+    validated_counterfactual_recommendations,
+)
 from app.video_views import render_video_pair
 from navigation import page_header
-from video_library import get_video
+from video_library import (
+    get_causal_diagnostic_job_for_snapshot,
+    get_causal_diagnostic_result,
+    get_video,
+    list_counterfactual_scenario_results,
+)
 
 
 def _valid_path(path: object) -> list[list[float]]:
@@ -301,6 +310,161 @@ def _candidate_rule_status(event: dict) -> str:
     return "Yes" if qualifies_near_miss(event) else "No"
 
 
+def _path_b_explanation(
+    result: dict,
+    recommendations: list[dict] | None = None,
+) -> list[tuple[str, str]]:
+    """Build only explanations present in the persisted diagnostic result."""
+    derived = result.get("derived_factors") or {}
+    baseline = derived.get("baseline_metrics") or {}
+    factors = result.get("contributing_factors") or []
+    unavailable = result.get("unavailable_factors") or []
+    recommendations = recommendations or []
+    outputs = []
+    outputs.append(("What happened?", str(result.get("analysis_summary") or "The persisted diagnostic contains no episode summary.")))
+    factor_text = " ".join(
+        str(item.get("explanation")) for item in factors if item.get("explanation")
+    ) or "No specific contributing factor was recorded."
+    outputs.append(("Measured factors", factor_text))
+    score = baseline.get("risk_score")
+    level = baseline.get("risk_level")
+    if score is not None or level:
+        classification = f"{level or 'Risk level unavailable'}; rule-based score {score:.3f}." if isinstance(score, (int, float)) else str(level)
+    else:
+        classification = "The persisted result did not provide a baseline risk classification."
+    outputs.append(("Why this risk level?", classification))
+    context = "; ".join(
+        f"{item.get('name', 'Context')}: {item.get('reason', 'unavailable')}"
+        for item in unavailable if isinstance(item, dict)
+    ) or "No unavailable contextual factors were listed in the result."
+    outputs.append(("Unavailable context", context))
+    change_text = " ".join(
+        f"{item.get('evidence')} {item.get('recommendation')} {item.get('qualification', '')}"
+        for item in recommendations
+    ) or "No persisted counterfactual result supported a recommendation for this episode."
+    outputs.append(("Potential change", change_text))
+    return outputs
+
+
+def _render_episode_diagnostic(episode: dict | None, video_name: str) -> None:
+    st.markdown("## Episode diagnostic · Path B")
+    st.caption(
+        "Persisted diagnostics are produced by the independent worker. The Streamlit page only reads saved results."
+    )
+    if episode is None:
+        return
+
+    with st.container(border=True):
+        st.markdown("### Episode details")
+        st.write(f"Video: {video_name}")
+        st.write(f"Pair: {episode.get('interaction_id', 'Unavailable')} · Episode: {episode.get('episode_id', 'Unavailable')}")
+        st.write(
+            f"Pedestrian track {episode.get('pedestrian_track_id', 'Unavailable')} · "
+            f"Vehicle track {episode.get('vehicle_track_id', 'Unavailable')}"
+        )
+        start_time = episode.get("start_time_seconds")
+        end_time = episode.get("end_time_seconds")
+        start_text = f"{start_time:.3f} s" if isinstance(start_time, (int, float)) else "Unavailable"
+        end_text = f"{end_time:.3f} s" if isinstance(end_time, (int, float)) else "Unavailable"
+        st.write(
+            f"Start: frame {episode.get('start_frame', 'Unavailable')} · {start_text}  "
+            f"End: frame {episode.get('end_frame', 'Unavailable')} · {end_text}"
+        )
+        st.write(
+            f"Close reason: {episode.get('close_reason') or 'Unavailable'} · "
+            f"Completion: {episode.get('completion_state') or 'Unknown'}"
+        )
+        snapshot_id = episode.get("snapshot_id")
+        if snapshot_id is None:
+            st.warning(
+                "No immutable diagnostic snapshot is available for this episode. "
+                "Incomplete episodes are not eligible for Path B jobs."
+            )
+            return
+        st.success(f"Snapshot available · ID {snapshot_id}")
+        st.caption(f"Input fingerprint (SHA-256): {episode.get('input_fingerprint', 'Unavailable')}")
+
+        if episode.get("completion_state") != "COMPLETE":
+            st.warning("This episode is not complete; no diagnostic result is displayed or scheduled.")
+            return
+
+        job = get_causal_diagnostic_job_for_snapshot(snapshot_id)
+        if st.button("Refresh diagnostic status", key=f"refresh_causal_job_{snapshot_id}"):
+            st.rerun()
+        if job is None:
+            st.info("No job is recorded for this snapshot yet. The independent worker discovers eligible snapshots.")
+            return
+
+        status = str(job.get("status", "UNKNOWN"))
+        st.markdown(f"**Job status:** {status}")
+        st.caption(f"Attempts: {job.get('attempts', 0)} / {job.get('max_attempts', 'Unavailable')}")
+        if status == "FAILED" and job.get("error_message"):
+            safe_error = _safe_job_error(job["error_message"])
+            st.warning(f"Last error: {safe_error}")
+        if status != "COMPLETE":
+            return
+
+        persisted = get_causal_diagnostic_result(job["job_id"])
+        if persisted is None:
+            st.warning("The job is marked complete, but no persisted diagnostic result was found.")
+            return
+        result = persisted.get("result_data") or {}
+        diagnostic_recommendations = result.get("recommendations", [])
+        candidate_recommendations = [
+            item for item in diagnostic_recommendations
+            if isinstance(item, dict)
+            and item.get("category") == "counterfactual_suggestion"
+        ] if isinstance(diagnostic_recommendations, list) else []
+        scenarios = (
+            list_counterfactual_scenario_results(job["job_id"])
+            if candidate_recommendations else []
+        )
+        supported = validated_counterfactual_recommendations(
+            candidate_recommendations, scenarios
+        )
+        st.markdown("### Persisted diagnostic explanation")
+        st.info(
+            "This deterministic kinematic diagnostic is not a validated causal-effect model. "
+            "Its rule-based score is not a collision probability. Values remain in image-plane "
+            "units unless a calibrated physical scale is explicitly available."
+        )
+        for heading, explanation in _path_b_explanation(result, supported):
+            st.markdown(f"**{heading}**  \n{explanation}")
+
+        with st.expander("Measured evidence and derived kinematics"):
+            st.json({
+                "measured_factors": result.get("measured_factors", {}),
+                "derived_factors": result.get("derived_factors", {}),
+            })
+        with st.expander("Assumptions, unavailable factors, and causal relationships"):
+            st.markdown("**Assumed factors**")
+            for item in result.get("assumed_factors", []):
+                if isinstance(item, dict):
+                    st.write(f"{item.get('name', 'Assumption')}: {item.get('description', item.get('value', ''))}")
+            st.markdown("**Unavailable factors**")
+            for item in result.get("unavailable_factors", []):
+                if isinstance(item, dict):
+                    st.write(f"{item.get('name', 'Context')}: {item.get('reason', 'Unavailable')}")
+            st.markdown("**Causal relationships in the deterministic model**")
+            for item in result.get("causal_relationships", []):
+                if isinstance(item, dict):
+                    st.write(f"{item.get('from', [])} → {item.get('to', 'Unavailable')}: {item.get('interpretation', '')}")
+        limitations = result.get("limitations", [])
+        if limitations:
+            with st.expander("Diagnostic limitations"):
+                for item in limitations:
+                    st.write(f"• {item}")
+
+        if supported:
+            st.markdown("### Evidence-based recommendations")
+            for item in supported:
+                st.markdown(f"**{item['scenario']}**")
+                st.write(item["evidence"])
+                st.write(item.get("recommendation", ""))
+                if item.get("qualification"):
+                    st.caption(item["qualification"])
+
+
 def render() -> None:
     page_header(
         "Causal Analysis",
@@ -316,6 +480,8 @@ def render() -> None:
     if not event:
         st.info("Choose an analyzed video and interaction to inspect its evidence.")
         return
+
+    episode = episode_selector(video_id, event_id, event)
 
     st.markdown(
         f"""
@@ -335,6 +501,11 @@ def render() -> None:
         </div>
         """,
         unsafe_allow_html=True,
+    )
+
+    _render_episode_diagnostic(
+        episode,
+        selected_video.get("original_name", "Selected video") if selected_video else "Selected video",
     )
 
     st.markdown(

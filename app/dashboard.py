@@ -10,7 +10,12 @@ from app.components import html_table, status_badge
 from app.video_processing import MODEL_WEIGHTS
 from app.video_views import render_video_pair
 from navigation import page_header
-from video_library import analysis_is_current, get_video, list_videos
+from video_library import (
+    analysis_is_current,
+    get_causal_diagnostic_queue_summary,
+    get_video,
+    list_videos,
+)
 
 
 def _latest_event_rows(events: list[dict]) -> list[list[str]]:
@@ -145,6 +150,20 @@ def _active_saved_video() -> dict | None:
     return get_video(active_id)
 
 
+def _render_path_b_summary() -> None:
+    counts = get_causal_diagnostic_queue_summary()
+    with st.container(border=True):
+        st.markdown("### Path B · Asynchronous diagnostics")
+        st.caption("Completed snapshots are evaluated by the independent worker; this page only reads queue counts.")
+        columns = st.columns(4)
+        for column, label, key in zip(
+            columns,
+            ("Awaiting", "Running", "Complete", "Failed"),
+            ("awaiting", "running", "complete", "failed"),
+        ):
+            column.metric(label, counts.get(key, 0))
+
+
 def render() -> None:
     page_header("Real-Time Near-Miss Detection", "Monitor pedestrians, vehicles and near-miss events in real time")
 
@@ -231,6 +250,8 @@ def render() -> None:
         ),
     ):
         column.metric(label, value)
+
+    _render_path_b_summary()
 
     left, right = st.columns([.83, 1.42], gap="large")
     with left:

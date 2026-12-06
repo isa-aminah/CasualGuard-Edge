@@ -3,6 +3,8 @@
 
 import json
 import os
+import atexit
+import queue
 import threading
 import time
 from datetime import datetime, timezone
@@ -22,6 +24,125 @@ HEARTBEAT_TIMEOUT = 15
 RISK_LEVELS = {"SAFE", "MEDIUM", "HIGH"}
 
 
+class MQTTAlertWorker:
+    """Bounded single-consumer queue that publishes alerts off the UI thread."""
+
+    def __init__(
+        self,
+        publish,
+        record_attempt,
+        record_result,
+        queue_size=64,
+        max_attempts=3,
+        acknowledgement_timeout=2.0,
+        retry_delays=(0.1, 0.3),
+    ):
+        if queue_size < 1 or max_attempts < 1 or acknowledgement_timeout <= 0:
+            raise ValueError("MQTT worker limits must be positive.")
+        self._queue = queue.Queue(maxsize=queue_size)
+        self._publish = publish
+        self._record_attempt = record_attempt
+        self._record_result = record_result
+        self.max_attempts = max_attempts
+        self.acknowledgement_timeout = acknowledgement_timeout
+        self.retry_delays = tuple(retry_delays)
+        self._lock = threading.Lock()
+        self._thread = None
+        self._accepting = False
+        self._stopping = threading.Event()
+
+    def start(self):
+        """Start once; repeated Streamlit reruns reuse the live worker."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self._accepting
+            self._stopping.clear()
+            self._accepting = True
+            self._thread = threading.Thread(
+                target=self._run,
+                name="causalguard-mqtt-alert-worker",
+                daemon=True,
+            )
+            self._thread.start()
+            return True
+
+    def submit(self, alert):
+        """Enqueue without waiting for broker activity or acknowledgements."""
+        with self._lock:
+            if not self._accepting:
+                return False
+            try:
+                self._queue.put_nowait(dict(alert))
+            except queue.Full:
+                return False
+            return True
+
+    def stop(self, timeout=5.0):
+        """Stop accepting, drain queued work within a bound, and join once."""
+        with self._lock:
+            thread = self._thread
+            if thread is None or not thread.is_alive():
+                self._accepting = False
+                return True
+            self._accepting = False
+            self._stopping.set()
+        thread.join(timeout=max(0.0, timeout))
+        return not thread.is_alive()
+
+    def _run(self):
+        while True:
+            try:
+                alert = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                if self._stopping.is_set():
+                    return
+                continue
+            try:
+                self._process(alert)
+            finally:
+                self._queue.task_done()
+
+    def _process(self, alert):
+        last_error = "MQTT publish failed without a diagnostic."
+        for attempt in range(self.max_attempts):
+            if self._stopping.is_set():
+                last_error = "MQTT worker stopped before delivery completed."
+                break
+            try:
+                self._record_attempt(alert)
+            except Exception as exc:
+                last_error = str(exc)
+                break
+
+            try:
+                acknowledged = self._publish(alert, self.acknowledgement_timeout)
+            except Exception as exc:
+                acknowledged = False
+                last_error = str(exc)
+            else:
+                last_error = alert.get("last_error") or "MQTT broker did not acknowledge publication."
+
+            if acknowledged:
+                # Do not immediately republish if persisting the broker ACK fails.
+                try:
+                    self._record_result(alert, "PUBLISHED", None)
+                except Exception:
+                    pass
+                return
+
+            if attempt + 1 < self.max_attempts and not self._stopping.is_set():
+                delay = self.retry_delays[min(attempt, len(self.retry_delays) - 1)] if self.retry_delays else 0
+                self._stopping.wait(max(0.0, delay))
+                if self._stopping.is_set():
+                    break
+
+        try:
+            self._record_result(alert, "FAILED", last_error)
+        except Exception:
+            # The database's stale PENDING lease remains retryable after restart.
+            pass
+
+
 class MQTTManager:
     """Thread-safe MQTT manager for the CAUSALGUARD dashboard."""
 
@@ -37,25 +158,88 @@ class MQTTManager:
         self.device_last_seen = None
         self.device_info = {}
         self.last_error = None
+        self._start_lock = threading.Lock()
+        self._started = False
+        self._shutdown_registered = False
+        self.alert_worker = MQTTAlertWorker(
+            publish=self._publish_queued_alert,
+            record_attempt=self._record_queued_attempt,
+            record_result=self._record_queued_result,
+        )
 
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
 
     def start(self):
-        """Start the MQTT connection in the background."""
-        try:
-            self.client.connect_async(MQTT_HOST, MQTT_PORT, 60)
-            self.client.loop_start()
-            return True
-        except Exception as exc:
-            self.last_error = str(exc)
-            return False
+        """Start MQTT transport and alert worker once across app reruns."""
+        with self._start_lock:
+            if self._started:
+                return True
+            try:
+                self.client.connect_async(MQTT_HOST, MQTT_PORT, 60)
+                self.client.loop_start()
+                self.alert_worker.start()
+                self._started = True
+                if not self._shutdown_registered:
+                    atexit.register(self.stop)
+                    self._shutdown_registered = True
+                return True
+            except Exception as exc:
+                self.last_error = str(exc)
+                return False
 
     def stop(self):
-        """Stop the MQTT client."""
-        self.client.loop_stop()
-        self.client.disconnect()
+        """Drain queued alerts and stop the client safely at process shutdown."""
+        if not self.alert_worker.stop(timeout=5.0):
+            self.last_error = "MQTT alert worker did not stop within the shutdown timeout."
+            return False
+        try:
+            self.client.loop_stop()
+            self.client.disconnect()
+        finally:
+            with self._start_lock:
+                self._started = False
+        return True
+
+    def enqueue_alert(self, alert):
+        """Submit a pre-claimed delivery; False means the bounded queue is full."""
+        return self.alert_worker.submit(alert)
+
+    def _publish_queued_alert(self, alert, timeout):
+        sent = self.publish_alert(
+            event_id=alert["episode_id"],
+            interaction_id=alert["interaction_id"],
+            episode_id=alert["episode_id"],
+            risk_level=alert["risk_level"],
+            risk_score=alert["risk_score"],
+            source=alert["source"],
+            t_cpa=alert.get("t_cpa"),
+            d_cpa=alert.get("d_cpa"),
+            timeout=timeout,
+        )
+        alert["last_error"] = self.last_error
+        return sent
+
+    @staticmethod
+    def _record_queued_attempt(alert):
+        from video_library import record_mqtt_delivery_attempt
+
+        record_mqtt_delivery_attempt(alert["video_id"], alert["episode_id"])
+
+    @staticmethod
+    def _record_queued_result(alert, status, error):
+        from video_library import record_mqtt_delivery
+
+        record_mqtt_delivery(
+            alert["video_id"],
+            alert["episode_id"],
+            alert["risk_level"],
+            status,
+            interaction_id=alert["interaction_id"],
+            episode_id=alert["episode_id"],
+            last_error=error,
+        )
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code.is_failure:
@@ -122,8 +306,10 @@ class MQTTManager:
         t_cpa=None,
         d_cpa=None,
         timeout=5.0,
+        interaction_id=None,
+        episode_id=None,
     ):
-        """Publish an alert and wait for MQTT QoS 1 broker acknowledgement."""
+        """Publish and await only broker QoS 1 acknowledgement, never device receipt."""
 
         level = str(risk_level).upper()
 
@@ -132,6 +318,9 @@ class MQTTManager:
 
         payload = {
             "event_id": str(event_id),
+            "interaction_id": str(interaction_id or event_id),
+            "episode_id": str(episode_id or event_id),
+            "delivery_acknowledgement": "BROKER_QOS1_ONLY",
             "risk_level": level,
             "risk_score": float(risk_score),
             "source": str(source),

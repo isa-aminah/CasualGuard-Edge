@@ -1,7 +1,4 @@
-import os
-import tempfile
 import unittest
-from unittest.mock import patch
 
 from alerting import (
     alert_severity,
@@ -18,6 +15,7 @@ from video_library import (
     save_video,
     set_alert_status,
 )
+from test_video_library import PostgreSQLTestCase
 
 
 def make_event(event_id="EV-1", time_seconds=1.0, interaction="P01 - V02", score=0.65):
@@ -42,19 +40,7 @@ def make_event(event_id="EV-1", time_seconds=1.0, interaction="P01 - V02", score
     }
 
 
-class AlertingTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary_directory = tempfile.TemporaryDirectory()
-        self.environment = patch.dict(
-            os.environ,
-            {"CAUSALGUARD_DATA_DIR": self.temporary_directory.name},
-        )
-        self.environment.start()
-
-    def tearDown(self):
-        self.environment.stop()
-        self.temporary_directory.cleanup()
-
+class AlertingTests(PostgreSQLTestCase):
     def test_consecutive_candidate_observation_count_uses_saved_synchronized_paths(self):
         self.assertEqual(consecutive_candidate_observations(make_event()), 3)
 

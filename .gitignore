@@ -33,6 +33,11 @@ __pycache__/
 .env.*
 !.env.example
 
+# Local Mosquitto configuration and credential files
+/mqtt-local.conf
+*.passwd
+*.pwfile
+
 # Generated model and experiment outputs
 models/
 runs/

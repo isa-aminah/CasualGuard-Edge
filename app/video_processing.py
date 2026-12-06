@@ -13,6 +13,10 @@ from typing import Callable
 
 import streamlit as st
 
+from app.interaction_identity import interaction_id
+from app.episode_inputs import build_episode_inputs
+from app.episode_assessments import build_episode_final_assessments
+from app.track_roles import PERSON_CLASS_ID, VEHICLE_CLASS_IDS, TrackRoleResolver
 from video_library import videos_directory
 
 try:
@@ -22,11 +26,9 @@ except ImportError:
 
 
 MODEL_WEIGHTS = os.environ.get("CAUSALGUARD_YOLO_MODEL", "yolo26n.pt")
-PERSON_CLASS_ID = 0
-VEHICLE_CLASS_IDS = {2, 3, 5, 7}
 TRACKED_CLASS_IDS = [PERSON_CLASS_ID, *sorted(VEHICLE_CLASS_IDS)]
 _TRACKING_LOCK = threading.Lock()
-ANALYSIS_VERSION = 5
+ANALYSIS_VERSION = 6
 TTC_MAX_SECONDS = 3.0
 CPA_MAX_DISTANCE_PX = 80.0
 RISK_DISTANCE_SCALE_PX = 8.0
@@ -132,16 +134,27 @@ def _classify_track(observations: list[dict]) -> str:
 def _finalize_track_classifications(
     tracked_objects: dict[int, dict],
 ) -> tuple[set[int], set[int]]:
-    """Classify completed tracks using XGBoost with heuristic fallback."""
+    """Resolve roles from detector evidence and use XGBoost as validation."""
 
     person_tracks = set()
     vehicle_tracks = set()
 
+    role_resolver = TrackRoleResolver()
+    replay_rows = []
+    for track_id, data in tracked_objects.items():
+        observations = data.get("observations", [])
+        for index, observation in enumerate(observations):
+            row = {**observation, "track_id": int(track_id)}
+            # The production pipeline always supplies frames. Keep this
+            # compatibility fallback for existing callers and test fixtures.
+            row.setdefault("frame", index)
+            replay_rows.append(row)
+    role_resolver.replay(replay_rows)
+
     for track_id, data in tracked_objects.items():
         observations = data.get("observations", [])
 
-        kind = "uncertain"
-        classification_method = "heuristic_fallback"
+        classification_method = "detector_role_resolver"
         classification_probability = None
         classification_probabilities = None
         classification_error = None
@@ -149,33 +162,45 @@ def _finalize_track_classifications(
         # Primary classifier: trained XGBoost model.
         try:
             result = classify_track(observations)
-
             predicted_label = result.get("label", "uncertain")
-
-            if predicted_label == "PEDESTRIAN":
-                kind = "pedestrian"
-            elif predicted_label == "VEHICLE":
-                kind = "vehicle"
-
-            if kind != "uncertain":
-                classification_method = "xgboost"
+            if predicted_label in {"PEDESTRIAN", "VEHICLE"}:
+                assignment = role_resolver.resolve_classifier(
+                    track_id, predicted_label, source="xgboost_validation"
+                )
+                if "CLASSIFIER_DISAGREEMENT" in assignment.conflict_reasons:
+                    classification_method = "xgboost_role_conflict"
+                else:
+                    classification_method = "xgboost_agreement"
                 classification_probability = result.get("probability")
                 classification_probabilities = result.get("probabilities")
+            else:
+                fallback_kind = _classify_track(observations)
+                if fallback_kind in {"pedestrian", "vehicle"}:
+                    role_resolver.resolve_classifier(
+                        track_id, fallback_kind, source="detector_heuristic"
+                    )
+                    classification_method = "heuristic_fallback"
 
         except Exception as exc:
             # Keep video processing operational if model inference fails.
             classification_error = type(exc).__name__
 
-        # Use the original detector-evidence heuristic when XGBoost
-        # is unavailable or cannot classify the completed track.
-        if kind == "uncertain":
-            kind = _classify_track(observations)
-            classification_method = "heuristic_fallback"
+        if classification_error is not None:
+            fallback_kind = _classify_track(observations)
+            if fallback_kind in {"pedestrian", "vehicle"}:
+                role_resolver.resolve_classifier(
+                    track_id, fallback_kind, source="detector_heuristic"
+                )
+                classification_method = "heuristic_fallback"
+
+        assignment = role_resolver.assignment(track_id)
+        kind = assignment.role
 
         data["kind"] = kind
         data["classification_method"] = classification_method
         data["classification_probability"] = classification_probability
         data["classification_probabilities"] = classification_probabilities
+        data["role_resolution"] = assignment.as_dict()
 
         if classification_error is not None:
             data["classification_error"] = classification_error
@@ -226,8 +251,17 @@ def _velocity_at(
 def calculate_cpa_metrics(
     pedestrian_path: list[list[float]],
     vehicle_path: list[list[float]],
+    *,
+    candidate_frame_bounds: tuple[int, int] | None = None,
+    fps: float | None = None,
 ) -> dict | None:
     """Calculate CPA, TTC, and risk from synchronized image-plane trajectories."""
+    if candidate_frame_bounds is not None:
+        if fps is None or not math.isfinite(float(fps)) or fps <= 0:
+            raise ValueError("A positive FPS is required for frame-bounded CPA.")
+        first_frame, last_frame = map(int, candidate_frame_bounds)
+        if first_frame < 0 or last_frame < first_frame:
+            raise ValueError("Candidate frame bounds are invalid.")
     vehicle_by_time = {point[0]: point for point in vehicle_path}
     synchronized = [
         (point, vehicle_by_time[point[0]])
@@ -241,6 +275,10 @@ def calculate_cpa_metrics(
     vehicle_synced = [pair[1] for pair in synchronized]
     candidates = []
     for index, (pedestrian, vehicle) in enumerate(synchronized):
+        if candidate_frame_bounds is not None:
+            anchor_frame = round(pedestrian[0] * float(fps))
+            if not first_frame <= anchor_frame <= last_frame:
+                continue
         pedestrian_velocity = _velocity_at(pedestrian_synced, index)
         vehicle_velocity = _velocity_at(vehicle_synced, index)
         if pedestrian_velocity is None or vehicle_velocity is None:
@@ -406,6 +444,8 @@ def analyze_video(
     confidence: float = 0.25,
     progress_callback: Callable[[float, str], None] | None = None,
     alert_callback: Callable[[dict], None] | None = None,
+    analysis_session_id: str | None = None,
+    session_progress_callback: Callable[[int, float], None] | None = None,
 ) -> dict:
     """Track the complete clip, save an annotated MP4, and return aggregate counts."""
     import cv2
@@ -418,8 +458,7 @@ def analyze_video(
 
     # Local import prevents a circular import.
     from app.live_alerts import IncrementalRiskEvaluator
-
-    live_evaluator = IncrementalRiskEvaluator()
+    live_evaluator = IncrementalRiskEvaluator(video_id=video_id)
 
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
@@ -468,6 +507,9 @@ def analyze_video(
             frames_processed += 1
 
             frame_time = (frames_processed - 1) / fps
+            if session_progress_callback is not None:
+                # The callback is expected to enqueue in memory; database I/O runs elsewhere.
+                session_progress_callback(frames_processed - 1, frame_time)
             live_observations = []
             boxes = result.boxes
             if boxes is not None and len(boxes):
@@ -515,6 +557,7 @@ def analyze_video(
                     live_observations.append({
                         "track_id": int(track_id),
                         "class_id": class_id,
+                        "frame": frames_processed - 1,
                         "time": frame_time,
                         "x": observation["x"],
                         "y": observation["y"],
@@ -524,6 +567,7 @@ def analyze_video(
             frame_warnings = live_evaluator.update_frame(
                 live_observations,
                 frame_time=frame_time,
+                frame_number=frames_processed - 1,
             )
             if alert_callback is not None:
                 for warning in frame_warnings:
@@ -546,6 +590,9 @@ def analyze_video(
 
         if writer is None or frames_processed == 0:
             raise ValueError("No video frames were decoded. Try re-encoding the clip as MP4.")
+        episode_lifecycles = live_evaluator.finish(
+            frames_processed - 1, (frames_processed - 1) / fps
+        )
         writer.release()
         writer = None
         if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
@@ -561,10 +608,28 @@ def analyze_video(
             video_id=video_id,
             fps=fps,
         )
+        episode_inputs = build_episode_inputs(
+            episode_lifecycles,
+            tracked_objects,
+            source_analysis_version=ANALYSIS_VERSION,
+            source_model=MODEL_WEIGHTS,
+        )
+        episode_assessments = build_episode_final_assessments(
+            episode_lifecycles,
+            tracked_objects,
+            fps=fps,
+        )
+
+        _attach_event_snapshots(
+            source=source,
+            events=events,
+            tracked_objects=tracked_objects,
+            video_id=video_id,
+        )
         if progress_callback:
             progress_callback(1.0, "Detection and ByteTrack analysis complete.")
 
-        return asdict(
+        result_data = asdict(
             VideoAnalysis(
                 analysis_version=ANALYSIS_VERSION,
                 processed_filename=processed_filename,
@@ -580,12 +645,84 @@ def analyze_video(
                 events=events,
             )
         )
+        result_data["analysis_session_id"] = analysis_session_id
+        result_data["episode_inputs"] = episode_inputs
+        result_data["episode_assessments"] = episode_assessments
+        return result_data
     finally:
         if writer is not None:
             writer.release()
         for temporary_file in (temporary_path, encoded_path):
             if temporary_file.exists():
                 temporary_file.unlink()
+
+
+def _attach_event_snapshots(
+    source: Path,
+    events: list[dict],
+    tracked_objects: dict[int, dict],
+    video_id: str,
+) -> None:
+    """Save one closest-approach snapshot for every interaction event."""
+    import cv2
+
+    snapshot_directory = videos_directory() / "snapshots"
+    snapshot_directory.mkdir(parents=True, exist_ok=True)
+
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        capture.release()
+        raise RuntimeError("Could not reopen the source video for event snapshots.")
+
+    try:
+        for event in events:
+            frame_number = int(event["closest_frame"])
+            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
+            success, frame = capture.read()
+
+            event["interaction_id"] = interaction_id(
+                video_id, event["pedestrian_track_id"], event["vehicle_track_id"]
+            )
+            event["snapshot_filename"] = None
+
+            if not success:
+                continue
+
+            participants = (
+                event["pedestrian_track_id"],
+                event["vehicle_track_id"],
+            )
+
+            for track_id in participants:
+                track = tracked_objects.get(track_id, {})
+                for observation in track.get("observations", []):
+                    if observation.get("frame") == frame_number:
+                        box = observation.get("box")
+                        if box and len(box) == 4:
+                            x1, y1, x2, y2 = map(int, box)
+                            cv2.rectangle(
+                                frame, (x1, y1), (x2, y2),
+                                (0, 255, 255), 2,
+                            )
+                            cv2.putText(
+                                frame,
+                                f"Track {track_id}",
+                                (x1, max(20, y1 - 8)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.6,
+                                (0, 255, 255),
+                                2,
+                            )
+                        break
+
+            filename = f"{event['event_id']}.jpg"
+            destination = snapshot_directory / filename
+
+            if cv2.imwrite(str(destination), frame):
+                event["snapshot_filename"] = f"snapshots/{filename}"
+
+    finally:
+        capture.release()
 
 
 def _encode_browser_mp4(
@@ -788,6 +925,8 @@ def _build_interaction_events(
             events.append(
                 {
                     "event_id": f"{video_id[:6].upper()}-{event_number:03}",
+                    "interaction_id": interaction_id(video_id, pedestrian_id, vehicle_id),
+                    "closest_frame": closest_frame,
                     "interaction": f"P{pedestrian_id:02} - V{vehicle_id:02}",
                     "pedestrian_track_id": pedestrian_id,
                     "vehicle_track_id": vehicle_id,

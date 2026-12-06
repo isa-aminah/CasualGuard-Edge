@@ -1,13 +1,19 @@
 """Upload, save, review, and run YOLO + ByteTrack on video clips."""
 
-import sqlite3
 from html import escape
 
 import streamlit as st
 
-from active_video import get_active_video, set_active_video
-from app.components import event_selector, html_table, metric_table
+from active_video import get_active_video, set_active_video, set_active_event
+from app.components import (
+    episode_assessment_explorer,
+    event_selector,
+    event_label,
+    html_table,
+    metric_table,
+)
 from app.video_processing import MODEL_WEIGHTS, analyze_video
+from app.analysis_sessions import AnalysisSessionHeartbeat
 from app.video_views import render_video_pair
 from navigation import page_header
 from video_library import (
@@ -16,10 +22,17 @@ from video_library import (
     analysis_is_current,
     delete_video,
     get_video,
+    get_mqtt_delivery,
     list_videos,
+    claim_mqtt_delivery,
+    record_live_observation,
+    record_mqtt_delivery,
     record_analysis,
+    start_video_analysis_session,
+    interrupt_video_analysis_session,
     save_video,
     source_path,
+    videos_directory,
 )
 
 def render() -> None:
@@ -81,15 +94,6 @@ def render() -> None:
                 key=selection_key,
                 help="Loading a saved clip makes it active across the dashboard, causal analysis, and other pages.",
             )
-            if st.button(
-                "Load selected video across pages",
-                type="primary",
-                use_container_width=True,
-                key=f"load_saved_video_{active_video_id or 'none'}",
-            ):
-                set_active_video(selected_library_id)
-                st.session_state["pending_shared_video_selection"] = selected_library_id
-                st.rerun()
 
             with st.expander("Saved video library"):
                 rows = [
@@ -145,8 +149,6 @@ def render() -> None:
                         st.rerun()
                     except VideoLibraryError as exc:
                         st.error(str(exc))
-                    except sqlite3.Error as exc:
-                        st.error(f"Could not remove the video record from the library: {exc}")
                     except OSError as exc:
                         st.error(f"Could not delete the saved video files: {exc}")
 
@@ -184,18 +186,88 @@ def render() -> None:
                     progress = st.progress(0, text="Preparing video analysis…")
                     live_alert_area = st.empty()
                     live_warning_count = {"value": 0}
+                    analysis_session_id = start_video_analysis_session(selected_video_id)
+                    session_heartbeat = AnalysisSessionHeartbeat(analysis_session_id)
+
 
                     def show_live_warning(warning: dict) -> None:
                         live_warning_count["value"] += 1
+                        record_live_observation(
+                            selected_video_id, warning, analysis_session_id
+                        )
+                        ttc = warning.get("ttc")
+                        ttc_display = f"{ttc:.2f}s" if ttc is not None else "unavailable"
+
+                        # Get the shared MQTT manager
+                        mqtt_manager = st.session_state.get("mqtt_manager")
+
+                        # Generate a unique alert ID
+                        interaction_key = warning["interaction_id"]
+                        event_id = warning["episode_id"]
+
+                        mqtt_message = "MQTT: Not sent"
+
+                        # Send the warning to the ESP32
+                        if mqtt_manager is not None:
+                            try:
+                                claimed = claim_mqtt_delivery(
+                                    selected_video_id,
+                                    event_id,
+                                    warning["risk_level"].upper(),
+                                    interaction_id=interaction_key,
+                                    episode_id=event_id,
+                                )
+                                if claimed:
+                                    queued = mqtt_manager.enqueue_alert({
+                                        "video_id": selected_video_id,
+                                        "interaction_id": interaction_key,
+                                        "episode_id": event_id,
+                                        "risk_level": warning["risk_level"].upper(),
+                                        "risk_score": warning["risk_score"],
+                                        "source": f"video:{selected_video_id}",
+                                        "t_cpa": warning.get("t_cpa"),
+                                        "d_cpa": warning["d_cpa"],
+                                    })
+                                    if queued:
+                                        mqtt_message = (
+                                            "MQTT: Queued; broker acknowledgement pending "
+                                            "(device receipt unconfirmed)"
+                                        )
+                                    else:
+                                        record_mqtt_delivery(
+                                            selected_video_id, event_id,
+                                            warning["risk_level"].upper(), "FAILED",
+                                            interaction_id=interaction_key,
+                                            episode_id=event_id,
+                                            last_error="MQTT alert queue is full or stopping.",
+                                        )
+                                        mqtt_message = "MQTT: Queue unavailable; retry on analysis rerun"
+                                else:
+                                    delivery = get_mqtt_delivery(selected_video_id, event_id)
+                                    status = delivery["delivery_status"] if delivery else "UNKNOWN"
+                                    if status == "PUBLISHED":
+                                        mqtt_message = "MQTT: Broker acknowledged; device receipt unconfirmed"
+                                    elif status == "FAILED":
+                                        mqtt_message = "MQTT: Previous delivery failed; retry on analysis rerun"
+                                    else:
+                                        mqtt_message = "MQTT: Duplicate queued alert suppressed"
+                            except Exception as exc:
+                                mqtt_message = f"MQTT error: {exc}"
+                        else:
+                            mqtt_message = "MQTT manager unavailable"
+
+                        # Display warning on dashboard
                         live_alert_area.warning(
                             f"PATH A WARNING #{live_warning_count['value']} | "
                             f"{warning['risk_level']} risk | "
                             f"Pedestrian {warning['pedestrian_track_id']} - "
                             f"Vehicle {warning['vehicle_track_id']} | "
                             f"Risk score: {warning['risk_score']:.2f} | "
-                            f"TTC: {warning['ttc']:.2f}s | "
-                            f"CPA distance: {warning['d_cpa']:.2f} px"
+                            f"TTC: {ttc_display} | "
+                            f"CPA distance: {warning['d_cpa']:.2f} px\n\n"
+                            f"**{mqtt_message}**"
                         )
+
 
                     try:
                         result = analyze_video(
@@ -203,35 +275,248 @@ def render() -> None:
                             selected_video_id,
                             progress_callback=lambda value, text: progress.progress(value, text=text),
                             alert_callback=show_live_warning,
+                            analysis_session_id=analysis_session_id,
+                            session_progress_callback=session_heartbeat.submit,
                         )
+                        session_heartbeat.stop()
                         record_analysis(selected_video_id, result)
                         st.success("Detection and tracking finished. The annotated video is saved in your library.")
                         st.rerun()
                     except (ImportError, ModuleNotFoundError) as exc:
+                        session_heartbeat.stop()
+                        interrupt_video_analysis_session(
+                            analysis_session_id, type(exc).__name__
+                        )
                         st.error(
                             "YOLO video dependencies are not installed. Install the project requirements "
                             "with `python -m pip install -r requirements.txt`, then restart Streamlit."
                         )
                         st.exception(exc)
                     except Exception as exc:
+                        session_heartbeat.stop()
+                        interrupt_video_analysis_session(
+                            analysis_session_id, type(exc).__name__
+                        )
                         st.error(f"Video analysis failed: {exc}")
                         st.caption("Check that the source clip is readable, the model weights are available, and the server can write to its data directory.")
             else:
                 st.info("Upload and save a video to run person and vehicle detection with YOLO + ByteTrack.")
 
+
     with details_col:
         with st.container(border=True):
-            st.markdown(f"<div class='cg-title'>Event Details · {event_id or '—'}</div>", unsafe_allow_html=True)
+            st.markdown(
+                f"<div class='cg-title'>Event Details · {event_id or '—'}</div>",
+                unsafe_allow_html=True,
+            )
+
             if event:
-                st.markdown(metric_table(event, include_location=True), unsafe_allow_html=True)
+                snapshot_filename = event.get("snapshot_filename")
+
+                if snapshot_filename:
+                    snapshot_path = videos_directory() / snapshot_filename
+
+                    if snapshot_path.is_file():
+                        st.image(
+                            str(snapshot_path),
+                            caption=(
+                                f"Closest-approach snapshot · "
+                                f"{event.get('time', 'N/A')} seconds"
+                            ),
+                            use_container_width=True,
+                        )
+                    else:
+                        st.warning("Event snapshot file was not found.")
+                else:
+                    st.info("No snapshot is available for this event.")
+
+                st.markdown(
+                    f"**Interaction:** {event.get('interaction', 'N/A')}"
+                )
+
+                st.markdown(
+                    f"**Risk level:** {event.get('risk_level', 'N/A').upper()}"
+                )
+
+                st.markdown(
+                    f"**Risk score:** {event.get('risk_score', 'N/A')}"
+                )
+
+                st.markdown(
+                    metric_table(event, include_location=True),
+                    unsafe_allow_html=True,
+                )
+
             elif selected_video and analysis_is_current(selected_video, MODEL_WEIGHTS):
-                st.info("No pedestrian-vehicle interactions met the close-approach threshold for this video.")
+                st.info(
+                    "No pedestrian-vehicle interactions met the "
+                    "close-approach threshold for this video."
+                )
             elif selected_video:
-                st.info("Run YOLO + ByteTrack to calculate event metrics from the selected video.")
+                st.info(
+                    "Run YOLO + ByteTrack to calculate event metrics "
+                    "from the selected video."
+                )
             else:
-                st.info("Event metrics appear here after a saved video is analyzed.")
+                st.info(
+                    "Event metrics appear here after a saved video is analyzed."
+                )
+
             if selected_video and selected_video["processed_at"]:
-                st.caption(f"Last processed: {selected_video['processed_at'][:19].replace('T', ' ')} UTC")
+                st.caption(
+                    f"Last processed: "
+                    f"{selected_video['processed_at'][:19].replace('T', ' ')} UTC"
+                )
+
+    # Event Explorer
+    st.divider()
+    st.markdown("## Interaction Event Explorer")
+    st.caption(
+        "Browse every detected pedestrian–vehicle interaction "
+        "and select an event for detailed analysis."
+    )
+
+    if selected_video and analysis_is_current(selected_video, MODEL_WEIGHTS):
+        saved_events = selected_video.get("analysis", {}).get("events", [])
+
+        if saved_events:
+            filter_col, search_col, sort_col = st.columns([1, 2, 1])
+
+            with filter_col:
+                risk_filter = st.selectbox(
+                    "Risk level",
+                    ["All", "High", "Medium", "Low"],
+                    key=f"event_risk_filter_{selected_video_id}",
+                )
+
+            with search_col:
+                event_search = st.text_input(
+                    "Search event or track ID",
+                    placeholder="e.g. A46AE5-001 or P43",
+                    key=f"event_search_{selected_video_id}",
+                )
+
+            with sort_col:
+                sort_order = st.selectbox(
+                    "Sort events",
+                    ["Highest risk", "Earliest first", "Latest first"],
+                    key=f"event_sort_{selected_video_id}",
+                )
+
+            filtered_events = []
+
+            for saved_event in saved_events:
+                level = str(saved_event.get("risk_level", "")).lower()
+
+                if risk_filter != "All" and level != risk_filter.lower():
+                    continue
+
+                searchable = " ".join([
+                    str(saved_event.get("event_id", "")),
+                    str(saved_event.get("interaction", "")),
+                    str(saved_event.get("pedestrian_track_id", "")),
+                    str(saved_event.get("vehicle_track_id", "")),
+                ]).lower()
+
+                if event_search.lower() not in searchable:
+                    continue
+
+                filtered_events.append(saved_event)
+
+            if sort_order == "Highest risk":
+                filtered_events.sort(
+                    key=lambda e: e.get("risk_score", 0),
+                    reverse=True,
+                )
+            elif sort_order == "Earliest first":
+                filtered_events.sort(
+                    key=lambda e: e.get("time_seconds", 0)
+                )
+            else:
+                filtered_events.sort(
+                    key=lambda e: e.get("time_seconds", 0),
+                    reverse=True,
+                )
+
+            high_count = sum(
+                str(e.get("risk_level", "")).lower() == "high"
+                for e in saved_events
+            )
+            medium_count = sum(
+                str(e.get("risk_level", "")).lower() == "medium"
+                for e in saved_events
+            )
+
+            metric_cols = st.columns(3)
+            metric_cols[0].metric("Total events", len(saved_events))
+            metric_cols[1].metric("High risk", high_count)
+            metric_cols[2].metric("Medium risk", medium_count)
+
+            st.caption(
+                f"Showing {len(filtered_events)} of {len(saved_events)} events"
+            )
+
+            if not filtered_events:
+                st.info("No events match the selected filters.")
+            else:
+                for saved_event in filtered_events:
+                    event_key = saved_event["event_id"]
+                    snapshot_filename = saved_event.get("snapshot_filename")
+                    snapshot_path = (
+                        videos_directory() / snapshot_filename
+                        if snapshot_filename else None
+                    )
+
+                    with st.container(border=True):
+                        image_col, info_col, action_col = st.columns(
+                            [1.2, 2, 1],
+                            vertical_alignment="center",
+                        )
+
+                        with image_col:
+                            if snapshot_path and snapshot_path.is_file():
+                                st.image(
+                                    str(snapshot_path),
+                                    use_container_width=True,
+                                )
+                            else:
+                                st.caption("Snapshot unavailable")
+
+                        with info_col:
+                            level = str(
+                                saved_event.get("risk_level", "Unknown")
+                            ).upper()
+
+                            st.markdown(f"**{event_key} · {level}**")
+                            st.write(
+                                saved_event.get("interaction", "Unknown interaction")
+                            )
+                            st.write(
+                                f"Timestamp: {saved_event.get('time', 'N/A')} s"
+                            )
+                            st.write(
+                                f"Risk score: "
+                                f"{saved_event.get('risk_score', 0):.3f}"
+                            )
+
+
+                        with action_col:
+                            st.button(
+                                "Inspect event",
+                                key=f"inspect_{selected_video_id}_{event_key}",
+                                use_container_width=True,
+                                on_click=set_active_event,
+                                args=(event_key,),
+                            )
+
+        else:
+            st.info("No interaction events are available for this video.")
+    else:
+        st.info("Analyze a video to populate the Event Explorer.")
+
+    episode_assessment_explorer(
+        selected_video_id if selected_video is not None else None
+    )
 
 if __name__ == "__main__":
     render()
