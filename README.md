@@ -1,4 +1,4 @@
-# CausalGuard-dge
+# CausalGuard-Edge
 
 ### Ubiquitous Edge-AI for Real-Time Pedestrian–Vehicle Near-Miss Detection and Causal Risk Analysis
 
