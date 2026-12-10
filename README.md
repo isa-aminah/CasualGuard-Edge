@@ -321,5 +321,3 @@ CausalGuard-Edge is developed as an undergraduate research and engineering proje
 **Project:** CausalGuard-Edge
 **Focus:** Edge AI | Computer Vision | Traffic Safety | Causal AI | Counterfactual Analysis
 **Application:** Pedestrian–Vehicle Near-Miss Detection and Risk Analysis
-
-Contributors: Sravanthi, Yuvashree, Isa Aminah
