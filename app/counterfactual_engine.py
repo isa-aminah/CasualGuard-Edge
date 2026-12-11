@@ -3,6 +3,7 @@
 import math
 
 from app.video_processing import calculate_cpa_metrics, calculate_pet
+from app.braking import braking_displacement
 
 
 def _valid_path(path: object) -> list[list[float]]:
@@ -141,7 +142,7 @@ def _simulate(
             and time >= brake_time
         ):
             elapsed = time - brake_time
-            traveled = max(0.0, brake_speed * elapsed - 0.5 * float(deceleration) * elapsed**2)
+            traveled = braking_displacement(brake_speed, float(deceleration), elapsed)
             simulated_vehicle = (
                 brake_position[0] + brake_direction[0] * traveled,
                 brake_position[1] + brake_direction[1] * traveled,

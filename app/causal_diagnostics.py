@@ -320,7 +320,7 @@ def _braking_paths(
     deceleration_px_s2: float,
 ) -> tuple[list[list[float]], list[list[float]]] | None:
     """Apply constant image-plane deceleration using the capped braking helper."""
-    if delay_seconds == 0.0 and deceleration_px_s2 == 0.0:
+    if deceleration_px_s2 == 0.0:
         return [point[:] for point in pedestrian_path], [point[:] for point in vehicle_path]
 
     if not vehicle_path:
@@ -643,10 +643,24 @@ def calculate_episode_diagnostics(
                     cpa, simulated_pedestrian, simulated_vehicle, conflict_zone
                 )
 
-        status = "AVAILABLE" if counterfactual is not None else "NOT_EVALUATED"
+        if (
+            counterfactual is None
+            or baseline_measurements.get("risk_score") is None
+            or counterfactual.get("risk_score") is None
+        ):
+            status = "NOT_EVALUATED"
+        else:
+            status = "AVAILABLE"
+
         limitations = []
-        if counterfactual is None:
-            limitations.append("The requested intervention could not be evaluated within the recorded synchronized trajectory bounds.")
+
+        if status == "NOT_EVALUATED":
+            limitations.append(
+                "A comparable baseline and counterfactual risk "
+                "score could not be established from the "
+                "recorded synchronized trajectories."
+            )
+
         if scenario_name == "earlier_braking":
             limitations.append("Deceleration is an explicit image-plane assumption, not a measured vehicle braking capability.")
         explanation = _scenario_explanation(

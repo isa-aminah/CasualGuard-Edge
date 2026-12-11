@@ -1,3 +1,4 @@
+import math
 
 def braking_displacement(v0: float, deceleration: float, elapsed: float) -> float:
     """Distance travelled under constant deceleration, capped at stopping distance.
@@ -7,6 +8,12 @@ def braking_displacement(v0: float, deceleration: float, elapsed: float) -> floa
     deceleration: distance/second²
     elapsed: seconds
     """
+    if not all(
+            math.isfinite(value)
+            for value in (v0, deceleration, elapsed)
+        ):
+            raise ValueError("Braking parameters must be finite.")
+    
     if v0 < 0:
         raise ValueError("Initial speed must be non-negative.")
     if deceleration < 0:
@@ -24,3 +31,4 @@ def braking_displacement(v0: float, deceleration: float, elapsed: float) -> floa
     t = min(elapsed, stopping_time)
 
     return v0 * t - 0.5 * deceleration * t**2
+
