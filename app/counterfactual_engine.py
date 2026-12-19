@@ -5,19 +5,44 @@ import math
 from app.video_processing import calculate_cpa_metrics, calculate_pet
 from app.braking import braking_displacement
 
+class SimulationUnavailableError(ValueError):
+    """A simulation cannot be evaluated using the recorded evidence."""
+
 
 def _valid_path(path: object) -> list[list[float]]:
     if not isinstance(path, list):
         return []
-    valid_points = []
+
+    points_by_time = {}
+
     for point in path:
         if (
             isinstance(point, list)
             and len(point) >= 3
-            and all(isinstance(value, (int, float)) and math.isfinite(value) for value in point[:3])
+            and all(
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                for value in point[:3]
+            )
         ):
-            valid_points.append([float(value) for value in point[:3]])
-    return sorted(valid_points, key=lambda point: point[0])
+            normalized = [float(value) for value in point[:3]]
+            timestamp = normalized[0]
+
+            if timestamp in points_by_time:
+                if points_by_time[timestamp] != normalized:
+                    raise ValueError(
+                        "Conflicting trajectory positions "
+                        "at the same timestamp."
+                    )
+                continue
+
+            points_by_time[timestamp] = normalized
+
+    return sorted(
+        points_by_time.values(),
+        key=lambda point: point[0],
+    )
 
 
 def _position_at(path: list[list[float]], time: float) -> tuple[float, float] | None:
@@ -82,6 +107,46 @@ def _path_speed(path: list[list[float]], time: float) -> float | None:
     velocity = _velocity_at(path, time)
     return math.hypot(*velocity) if velocity is not None else None
 
+def _finite_number(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{name} must be a finite number.")
+    return float(value)
+
+
+def _validate_intervention(
+    scenario: str,
+    value: object,
+) -> float | tuple[float, float]:
+    if scenario == "Reduce vehicle speed":
+        reduction = _finite_number(value, "Speed reduction")
+        if not 0.0 <= reduction <= 100.0:
+            raise ValueError("Speed reduction must be between 0 and 100 percent.")
+        return reduction
+
+    if scenario == "Earlier braking":
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise ValueError(
+                "Braking requires a delay and a deceleration."
+            )
+
+        delay = _finite_number(value[0], "Braking delay")
+        deceleration = _finite_number(value[1], "Deceleration")
+
+        if delay < 0 or deceleration < 0:
+            raise ValueError(
+                "Braking delay and deceleration must be nonnegative."
+            )
+
+        return delay, deceleration
+
+    if scenario == "Alternative pedestrian timing":
+        return _finite_number(value, "Pedestrian time shift")
+
+    raise ValueError(f"Unknown counterfactual scenario: {scenario!r}")
 
 def _simulate(
     event: dict,
@@ -90,16 +155,24 @@ def _simulate(
     selected_time: float | None = None,
 ) -> dict:
     """Recalculate baseline and intervention metrics on the same synchronized samples."""
+    value = _validate_intervention(scenario, value)
+
     pedestrian_path = _valid_path(event.get("pedestrian_path"))
     vehicle_path = _valid_path(event.get("vehicle_path"))
     if len(pedestrian_path) < 2 or len(vehicle_path) < 2:
-        raise ValueError("This event does not contain enough trajectory points to simulate.")
+        raise SimulationUnavailableError("This event does not contain enough trajectory points to simulate.")
 
     if selected_time is None:
-        selected_time = float(event.get("time_seconds", pedestrian_path[0][0]))
+        selected_time = event.get(
+            "time_seconds", pedestrian_path[0][0]
+        )
+
+    selected_time = _finite_number(
+        selected_time, "Selected observation time"
+    )
     baseline_pedestrian, baseline_vehicle = _synchronized_paths(event, selected_time)
     if len(baseline_pedestrian) < 2:
-        raise ValueError("The selected observation has fewer than two synchronized future track samples.")
+        raise SimulationUnavailableError("The selected observation has fewer than two synchronized future track samples.")
 
     selected_time = baseline_pedestrian[0][0]
     baseline_cpa = calculate_cpa_metrics(baseline_pedestrian, baseline_vehicle)
@@ -120,13 +193,28 @@ def _simulate(
         if brake_velocity is not None and brake_speed and brake_speed > 0
         else None
     )
+    if scenario == "Earlier braking" and float(deceleration) > 0:
+        if brake_time >= baseline_vehicle[-1][0]:
+            raise SimulationUnavailableError(
+                "Braking scenario unavailable: no recorded observations "
+                "after the assumed braking start time."
+            )
+        if (
+            brake_position is None
+            or brake_direction is None
+            or brake_speed is None
+        ):
+            raise SimulationUnavailableError(
+                "Braking scenario unavailable: the required vehicle "
+                "motion could not be established."
+            )
 
     for pedestrian_point, vehicle_point in zip(baseline_pedestrian, baseline_vehicle):
         time = vehicle_point[0]
         pedestrian_position = (pedestrian_point[1], pedestrian_point[2])
         simulated_vehicle = (vehicle_point[1], vehicle_point[2])
 
-        if scenario == "Reduce vehicle speed":
+        if scenario == "Reduce vehicle speed" and value != 0.0:
             reduction = float(value)
             factor = 1.0 - reduction / 100.0
             simulated_vehicle = (
@@ -147,18 +235,24 @@ def _simulate(
                 brake_position[0] + brake_direction[0] * traveled,
                 brake_position[1] + brake_direction[1] * traveled,
             )
-        elif scenario == "Alternative pedestrian timing":
+        elif scenario == "Alternative pedestrian timing" and value != 0.0:
             shift = float(value)
             shifted_position = _position_at(pedestrian_path, time - shift)
             if shifted_position is None:
-                continue
+                raise SimulationUnavailableError(
+                    "The chosen pedestrian time shift cannot be evaluated "
+                    "over the complete baseline observation window."
+                )
             pedestrian_position = shifted_position
 
         scenario_pedestrian.append([time, *pedestrian_position])
         scenario_vehicle.append([time, *simulated_vehicle])
 
     if len(scenario_pedestrian) < 2:
-        raise ValueError("The chosen pedestrian time shift leaves fewer than two overlapping track samples.")
+        raise RuntimeError(
+            "Simulation produced fewer than two trajectory samples "
+            "despite sufficient synchronized baseline observations."
+        )
 
     scenario_cpa = calculate_cpa_metrics(scenario_pedestrian, scenario_vehicle)
     scenario_pet = _pet(event, scenario_pedestrian, scenario_vehicle)

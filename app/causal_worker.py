@@ -14,17 +14,21 @@ import signal
 import threading
 import time
 import uuid
+import psycopg
 from dataclasses import dataclass
 from typing import Callable
 
 from app import causal_diagnostics
+from app.versions import (
+    DEFAULT_DIAGNOSTIC_VERSION,
+    SUPPORTED_SOURCE_ANALYSIS_VERSION,
+)
 from app.episode_inputs import verify_episode_input_fingerprint
 from app.interaction_identity import episode_identity, interaction_id
 import video_library as repository
 
 
 LOGGER = logging.getLogger("causalguard.causal_worker")
-DEFAULT_DIAGNOSTIC_VERSION = "episode-diagnostics-v1"
 _FINGERPRINT_FIELDS = (
     "video_id", "interaction_id", "episode_id", "source_analysis_version",
     "source_model", "context_start_frame", "context_start_time_seconds",
@@ -62,8 +66,13 @@ class WorkerConfig:
             raise ValueError("heartbeat_seconds must be shorter than lease_seconds")
         if self.max_attempts < 1 or self.discovery_batch_size < 1:
             raise ValueError("attempt and discovery limits must be positive")
-        if self.retry_backoff_seconds < 0:
-            raise ValueError("retry_backoff_seconds must be non-negative")
+        if (
+            not math.isfinite(self.retry_backoff_seconds)
+            or self.retry_backoff_seconds < 0
+        ):
+            raise ValueError(
+                "retry_backoff_seconds must be finite and non-negative"
+            )
 
 
 class CausalDiagnosticWorker:
@@ -87,6 +96,7 @@ class CausalDiagnosticWorker:
             self.config.diagnostic_version,
             self.config.model_version,
             limit=self.config.discovery_batch_size,
+            source_analysis_version=SUPPORTED_SOURCE_ANALYSIS_VERSION,
         )
         scheduled = 0
         for snapshot in snapshots:
@@ -133,9 +143,25 @@ class CausalDiagnosticWorker:
         )
         heartbeat.start()
         try:
+            if (
+                job.get("diagnostic_version") != self.config.diagnostic_version
+                or job.get("model_version") != self.config.model_version
+            ):
+                raise ValueError("Claimed job version is incompatible.")
+
             snapshot = self.repository.get_episode_trajectory_snapshot(job["snapshot_id"])
+
             if snapshot is None:
-                raise ValueError("The job's complete immutable episode snapshot is unavailable.")
+                raise ValueError(
+                    "The job's complete immutable episode snapshot is unavailable."
+                )
+            if (
+                snapshot.get("source_analysis_version")
+                != SUPPORTED_SOURCE_ANALYSIS_VERSION
+            ):
+                raise ValueError(
+                    "Snapshot source analysis version is incompatible."
+                )
             fingerprint_payload = {
                 **{key: snapshot[key] for key in _FINGERPRINT_FIELDS},
                 "input_fingerprint": snapshot["input_fingerprint"],
@@ -163,6 +189,47 @@ class CausalDiagnosticWorker:
             scenarios = diagnostic.get("counterfactual_scenarios")
             if not isinstance(scenarios, list):
                 raise ValueError("Diagnostic output has no counterfactual scenario list.")
+            expected_names = {
+                "reduced_vehicle_speed",
+                "earlier_braking",
+                "alternative_pedestrian_crossing_time",
+            }
+
+            calculation_status = diagnostic.get("calculation_status")
+
+            if calculation_status == "INSUFFICIENT_DATA":
+                if scenarios:
+                    raise ValueError(
+                        "Insufficient-data diagnostics must not contain scenario results."
+                    )
+            elif calculation_status in {"COMPLETE", "CPA_UNAVAILABLE"}:
+                if len(scenarios) != len(expected_names):
+                    raise ValueError(
+                        "Diagnostic output must contain exactly three scenarios."
+                    )
+
+                seen_names = set()
+
+                for scenario in scenarios:
+                    if not isinstance(scenario, dict):
+                        raise ValueError("Malformed scenario record.")
+
+                    name = scenario.get("scenario_name")
+
+                    if not isinstance(name, str) or name not in expected_names or name in seen_names:
+                        raise ValueError(
+                            "Unexpected or duplicate counterfactual scenario."
+                        )
+
+                    if scenario.get("scenario_version") != causal_diagnostics.SCENARIO_VERSION:
+                        raise ValueError(
+                            "Counterfactual scenario version mismatch."
+                        )
+
+                    seen_names.add(name)
+            else:
+                raise ValueError("Unsupported diagnostic calculation status.")
+
             causal_fields = {
                 "causal_graph": {"relationships": diagnostic.get("causal_relationships", [])},
                 "input_variables": diagnostic.get("measured_factors", {}),
@@ -204,6 +271,11 @@ class CausalDiagnosticWorker:
             )
             LOGGER.info("Completed causal diagnostic job %s", job_id)
             return True
+            if (
+                job.get("diagnostic_version") != self.config.diagnostic_version
+                or job.get("model_version") != self.config.model_version
+            ):
+                raise ValueError("Claimed job version is incompatible.")
         except Exception as exc:
             LOGGER.exception("Causal diagnostic job %s failed", job_id)
             if not lease_lost.is_set():
@@ -223,12 +295,18 @@ class CausalDiagnosticWorker:
 
     def run_once(self) -> bool:
         """Schedule pending snapshots and process at most one claim."""
+        if self.stop_event.is_set():
+            return False
         self.repository.recover_expired_causal_diagnostic_jobs()
         self.discover_and_schedule()
         if self.stop_event.is_set():
             return False
         job = self.repository.claim_causal_diagnostic_job(
-            self.config.worker_id, lease_seconds=self.config.lease_seconds
+            self.config.worker_id,
+            lease_seconds=self.config.lease_seconds,
+            diagnostic_version=self.config.diagnostic_version,
+            model_version=self.config.model_version,
+            source_analysis_version=SUPPORTED_SOURCE_ANALYSIS_VERSION,
         )
         if job is None:
             return False
@@ -236,11 +314,34 @@ class CausalDiagnosticWorker:
         return True
 
     def run_forever(self) -> None:
-        """Continue polling until shutdown; shutdown prevents further claims."""
+        """Continue polling until shutdown."""
+        retryable_errors = (
+            psycopg.OperationalError,
+            psycopg.errors.SerializationFailure,
+            psycopg.errors.DeadlockDetected,
+        )
+
         while not self.stop_event.is_set():
-            did_work = self.run_once()
+            try:
+                did_work = self.run_once()
+            except (repository.VideoLibraryError, psycopg.Error) as exc:
+                cause = (
+                    exc.__cause__
+                    if isinstance(exc, repository.VideoLibraryError)
+                    else exc
+                )
+
+                if not isinstance(cause, retryable_errors):
+                    raise
+
+                LOGGER.warning(
+                    "Database operation failed; worker will retry."
+                )
+                did_work = False
+
             if not did_work:
                 self.stop_event.wait(self.config.poll_seconds)
+
 
 
 def _config_from_environment() -> WorkerConfig:

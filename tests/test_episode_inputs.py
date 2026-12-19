@@ -64,6 +64,155 @@ class EpisodeInputTests(unittest.TestCase):
                 source_analysis_version=6, source_model="model",
             )
 
+    def test_pre_context_cannot_establish_episode_completeness(self):
+        sparse_tracks = {
+            track_id: {
+                "observations": track["observations"][:3]
+            }
+            for track_id, track in self.tracks.items()
+        }
+        snapshot = build_episode_inputs(
+            [self.episode], sparse_tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+        self.assertEqual(snapshot["completion_state"], "INCOMPLETE")
+        self.assertIsNone(snapshot["input_fingerprint"])
+
+    def test_two_synchronized_episode_observations_are_sufficient(self):
+        sufficient_tracks = {
+            track_id: {
+                "observations": track["observations"][2:4]
+            }
+            for track_id, track in self.tracks.items()
+        }
+        snapshot = build_episode_inputs(
+            [self.episode], sufficient_tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+        self.assertEqual(snapshot["completion_state"], "COMPLETE")
+        self.assertTrue(verify_episode_input_fingerprint(snapshot))
+
+    def test_matching_frames_with_mismatched_timestamps_are_insufficient(self):
+        self.tracks[2]["observations"][3]["time"] = 1.5
+        self.tracks[2]["observations"][4]["time"] = 1.99
+
+        snapshot = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+        self.assertEqual(snapshot["completion_state"], "INCOMPLETE")
+        self.assertIsNone(snapshot["input_fingerprint"])
+
+    def test_duplicate_timestamps_cannot_establish_completeness(self):
+        for track in self.tracks.values():
+            for point in track["observations"][2:]:
+                point["time"] = 1.0
+
+        snapshot = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+        self.assertEqual(snapshot["completion_state"], "INCOMPLETE")
+        self.assertIsNone(snapshot["input_fingerprint"])
+
+    def test_identical_duplicates_preserve_fingerprint(self):
+        original = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        duplicate = dict(self.tracks[1]["observations"][2])
+        self.tracks[1]["observations"].append(duplicate)
+
+        result = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        self.assertEqual(result["completion_state"], "COMPLETE")
+        self.assertEqual(
+            original["input_fingerprint"],
+            result["input_fingerprint"],
+        )
+
+    def test_conflicting_duplicate_marks_episode_incomplete(self):
+        duplicate = dict(self.tracks[1]["observations"][2])
+        duplicate["x"] += 20
+        self.tracks[1]["observations"].append(duplicate)
+
+        result = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        self.assertEqual(result["completion_state"], "INCOMPLETE")
+        self.assertEqual(
+            result["incomplete_reason"],
+            "INCONSISTENT_TRACK_OBSERVATIONS",
+        )
+        self.assertIsNone(result["input_fingerprint"])
+
+    def test_same_frame_with_different_timestamps_is_rejected(self):
+        for track in self.tracks.values():
+            duplicate = dict(track["observations"][2])
+            duplicate["time"] = 1.04
+            track["observations"].append(duplicate)
+
+        result = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        self.assertEqual(result["completion_state"], "INCOMPLETE")
+        self.assertEqual(
+            result["incomplete_reason"],
+            "INCONSISTENT_TRACK_OBSERVATIONS",
+        )
+        self.assertIsNone(result["input_fingerprint"])
+
+    def test_nonmonotonic_timestamps_are_rejected(self):
+        for track in self.tracks.values():
+            track["observations"][2]["time"] = 1.6
+            track["observations"][3]["time"] = 1.4
+
+        result = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        self.assertEqual(result["completion_state"], "INCOMPLETE")
+        self.assertEqual(
+            result["incomplete_reason"],
+            "INCONSISTENT_TRACK_OBSERVATIONS",
+        )
+
+    def test_inconsistent_frame_time_boundaries_are_excluded(self):
+        original = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        for track in self.tracks.values():
+            for frame, timestamp in (
+                (24, 1.1),
+                (26, 0.9),
+                (51, 1.9),
+            ):
+                point = dict(track["observations"][2])
+                point["frame"] = frame
+                point["time"] = timestamp
+                track["observations"].append(point)
+
+        result = build_episode_inputs(
+            [self.episode], self.tracks,
+            source_analysis_version=6, source_model="model",
+        )[0]
+
+        self.assertEqual(result["completion_state"], "COMPLETE")
+        self.assertEqual(
+            original["input_fingerprint"],
+            result["input_fingerprint"],
+        )
 
 if __name__ == "__main__":
     unittest.main()

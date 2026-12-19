@@ -1,29 +1,41 @@
 """Video-grounded event evidence and proposed structural causal graph"""
 
 from html import escape
+from app.path_b_presentation import causal_reason_statement
+import hashlib
 import math
 
 import plotly.graph_objects as go
 import streamlit as st
 
-from active_video import get_active_video
-from app.components import episode_selector, event_selector, html_table
+from active_video import (
+    get_active_episode,
+    get_active_video,
+    set_active_episode,
+)
+from app.components import event_selector, html_table
+from app.episode_assessments import matching_episodes_for_event
+from app.interaction_identity import interaction_id as make_interaction_id
+from app.performance import measure_page
+from app.path_b_presentation import causal_reason_statement
+from app.path_b_presentation import safe_job_error as _safe_job_error
 from app.video_processing import (
     CPA_MAX_DISTANCE_PX,
     TTC_MAX_SECONDS,
     qualifies_near_miss,
 )
-from app.path_b_presentation import (
-    safe_job_error as _safe_job_error,
-    validated_counterfactual_recommendations,
-)
 from app.video_views import render_video_pair
+from app.request_cache import begin_page_request, get_video_for_request
 from navigation import page_header
+from app.versions import MODEL_VERSION
+from app.versions import (
+    DEFAULT_DIAGNOSTIC_VERSION,
+    SUPPORTED_SOURCE_ANALYSIS_VERSION,
+)
+
 from video_library import (
-    get_causal_diagnostic_job_for_snapshot,
-    get_causal_diagnostic_result,
-    get_video,
-    list_counterfactual_scenario_results,
+    get_episode_diagnostic_bundle,
+    list_episodes_for_interaction,
 )
 
 
@@ -60,11 +72,11 @@ def _proposed_scm_figure(
     def detail(label: str, value: str) -> str:
         if value == "Not annotated":
             return (
-                f"{escape(label)}<br>"
-                "<span style='color:#a8b6c9;font-weight:600'>"
+                f"<b>{escape(label)}:</b> "
+                "<span style='color:#cbd5e1;font-weight:600'>"
                 "Not annotated</span>"
             )
-        return f"{escape(label)}<br><b>{escape(value)}</b>"
+        return f"<b>{escape(label)}:</b> {escape(value)}"
 
     context = [
         detail("Visibility", str(event.get("visibility") or "Not annotated")),
@@ -78,41 +90,41 @@ def _proposed_scm_figure(
     ]
     geometry = [
         detail("Closest separation", metric("d_cpa", 1, distance_unit)),
+        detail("Time to closest approach", metric("t_cpa", 2, "s")),
         detail("Closing speed", metric("closing_rate", 1, speed_unit)),
         detail("Rule limit", f"{CPA_MAX_DISTANCE_PX:.0f} px"),
     ]
     indicators = [
-        detail("tCPA", metric("t_cpa", 2, "s")),
         detail("TTC", metric("ttc", 2, "s")),
         detail("Estimated PET", metric("pet", 3, "s")),
+        detail("Role", "Supporting only; not a risk input"),
     ]
     candidate_status = _candidate_rule_status(event)
     outcome = [
         detail("Risk category", str(event.get("risk_level") or unavailable)),
         detail("Risk score", metric("risk_score", 3, "")),
         detail("Candidate rule", candidate_status),
+        detail("Risk inputs", "tCPA and dCPA"),
     ]
 
     node_colors = ["#f59e0b", "#14b8a6", "#38bdf8", "#a78bfa", "#fb7185"]
     nodes = [
-        ("CONTEXT", context, node_colors[0]),
-        ("TRACK MOTION", motion, node_colors[1]),
-        ("CONFLICT GEOMETRY", geometry, node_colors[2]),
-        ("CONFLICT INDICATORS", indicators, node_colors[3]),
-        ("RULE-BASED OUTCOME", outcome, node_colors[4]),
+        ("CONTEXT", context, node_colors[0], 0.12, 0.78, 0.50, 0.94),
+        ("TRACK MOTION", motion, node_colors[1], 0.37, 0.78, 0.50, 0.94),
+        ("CONFLICT GEOMETRY", geometry, node_colors[2], 0.62, 0.78, 0.50, 0.94),
+        ("RULE-BASED OUTCOME", outcome, node_colors[4], 0.87, 0.78, 0.50, 0.94),
+        ("SUPPORTING INDICATORS", indicators, node_colors[3], 0.37, 0.30, 0.07, 0.43),
     ]
-    centers = [0.105, 0.3025, 0.5, 0.6975, 0.895]
     figure = go.Figure()
 
-    for index, (title, details, color) in enumerate(nodes):
-        center = centers[index]
-        left, right = center - 0.084, center + 0.084
+    for title, details, color, center, center_y, bottom, top in nodes:
+        left, right = center - 0.105, center + 0.105
         figure.add_shape(
             type="rect",
             x0=left,
             x1=right,
-            y0=0.17,
-            y1=0.86,
+            y0=bottom,
+            y1=top,
             line=dict(color=color, width=1.8),
             fillcolor="rgba(13,23,38,.98)",
             layer="below",
@@ -121,15 +133,15 @@ def _proposed_scm_figure(
             type="rect",
             x0=left,
             x1=right,
-            y0=0.83,
-            y1=0.86,
+            y0=top - 0.03,
+            y1=top,
             line=dict(width=0),
             fillcolor=color,
             layer="below",
         )
         figure.add_annotation(
             x=center,
-            y=0.76,
+            y=top - 0.075,
             text=f"<b>{title}</b>",
             showarrow=False,
             xanchor="center",
@@ -139,18 +151,18 @@ def _proposed_scm_figure(
         )
         figure.add_annotation(
             x=center,
-            y=0.49,
-            text="<br><br>".join(details),
+            y=center_y,
+            text="<br>".join(details),
             showarrow=False,
             xanchor="center",
-            yanchor="middle",
+            yanchor="top",
             align="center",
-            font=dict(size=13, color="#f1f5f9", family="Inter, Arial, sans-serif"),
+            font=dict(size=12, color="#f1f5f9", family="Inter, Arial, sans-serif"),
         )
         figure.add_trace(
             go.Scatter(
                 x=[center],
-                y=[0.49],
+                y=[center_y],
                 mode="markers",
                 marker=dict(size=1, color="rgba(0,0,0,0)"),
                 hovertemplate=(
@@ -162,18 +174,17 @@ def _proposed_scm_figure(
             )
         )
 
-    arrow_labels = [
-        "Context link<br>assumed",
-        "Observed tracks",
-        "Derived geometry",
-        "Scoring rule",
+    directed_edges = [
+        (0.475, 0.69, 0.515, 0.69),
+        (0.725, 0.69, 0.765, 0.69),
+        (0.37, 0.50, 0.37, 0.43),
     ]
-    for index, label in enumerate(arrow_labels):
+    for start_x, start_y, end_x, end_y in directed_edges:
         figure.add_annotation(
-            x=centers[index + 1] - 0.086,
-            y=0.55,
-            ax=centers[index] + 0.086,
-            ay=0.55,
+            x=end_x,
+            y=end_y,
+            ax=start_x,
+            ay=start_y,
             xref="x",
             yref="y",
             axref="x",
@@ -183,16 +194,29 @@ def _proposed_scm_figure(
             arrowhead=3,
             arrowsize=1.1,
             arrowwidth=2,
-            arrowcolor="#fbbf24" if index == 0 else "#9bb0c9",
+            arrowcolor="#9bb0c9",
         )
+    for x, label in (
+        (0.495, "Kinematic derivation"),
+        (0.745, "tCPA + dCPA risk inputs"),
+        (0.12, "Descriptive only; no causal effect estimated"),
+    ):
         figure.add_annotation(
-            x=(centers[index] + centers[index + 1]) / 2,
-            y=0.08,
+            x=x,
+            y=0.46,
             text=label,
             showarrow=False,
             align="center",
-            font=dict(size=12, color="#f1f5f9"),
+            font=dict(size=10, color="#dbe7f3"),
         )
+    figure.add_annotation(
+        x=0.5,
+        y=0.025,
+        text="Selected event-level evidence; episode diagnostic evidence may differ.",
+        showarrow=False,
+        align="center",
+        font=dict(size=11, color="#dbe7f3"),
+    )
 
     safe_video_name = escape(str(video_name))
     figure.update_layout(
@@ -208,13 +232,13 @@ def _proposed_scm_figure(
             yanchor="top",
             font=dict(size=16, color="#f8fafc", family="Inter, Arial, sans-serif"),
         ),
-        height=500,
-        margin=dict(l=18, r=18, t=82, b=28),
+        height=650,
+        margin=dict(l=18, r=18, t=82, b=36),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(9,19,33,.35)",
         font=dict(color="#f1f5f9", size=13),
         xaxis=dict(range=[0, 1], visible=False, fixedrange=True),
-        yaxis=dict(range=[0.02, 0.92], visible=False, fixedrange=True),
+        yaxis=dict(range=[0, 1], visible=False, fixedrange=True),
         hoverlabel=dict(
             bgcolor="#111827",
             bordercolor="#475569",
@@ -310,210 +334,462 @@ def _candidate_rule_status(event: dict) -> str:
     return "Yes" if qualifies_near_miss(event) else "No"
 
 
-def _path_b_explanation(
-    result: dict,
-    recommendations: list[dict] | None = None,
-) -> list[tuple[str, str]]:
-    """Build only explanations present in the persisted diagnostic result."""
-    derived = result.get("derived_factors") or {}
-    baseline = derived.get("baseline_metrics") or {}
-    factors = result.get("contributing_factors") or []
-    unavailable = result.get("unavailable_factors") or []
-    recommendations = recommendations or []
-    outputs = []
-    outputs.append(("What happened?", str(result.get("analysis_summary") or "The persisted diagnostic contains no episode summary.")))
-    factor_text = " ".join(
-        str(item.get("explanation")) for item in factors if item.get("explanation")
-    ) or "No specific contributing factor was recorded."
-    outputs.append(("Measured factors", factor_text))
-    score = baseline.get("risk_score")
-    level = baseline.get("risk_level")
-    if score is not None or level:
-        classification = f"{level or 'Risk level unavailable'}; rule-based score {score:.3f}." if isinstance(score, (int, float)) else str(level)
+def _episode_label(ordinal: int, episode: dict) -> str:
+    start_frame = episode.get("start_frame")
+    end_frame = episode.get("end_frame")
+    if start_frame is not None and end_frame is not None:
+        bounds = f"Frames {start_frame}–{end_frame}"
+    elif start_frame is not None:
+        bounds = f"From frame {start_frame}"
     else:
-        classification = "The persisted result did not provide a baseline risk classification."
-    outputs.append(("Why this risk level?", classification))
-    context = "; ".join(
-        f"{item.get('name', 'Context')}: {item.get('reason', 'unavailable')}"
-        for item in unavailable if isinstance(item, dict)
-    ) or "No unavailable contextual factors were listed in the result."
-    outputs.append(("Unavailable context", context))
-    change_text = " ".join(
-        f"{item.get('evidence')} {item.get('recommendation')} {item.get('qualification', '')}"
-        for item in recommendations
-    ) or "No persisted counterfactual result supported a recommendation for this episode."
-    outputs.append(("Potential change", change_text))
-    return outputs
+        bounds = "Frame range unavailable"
+    lifecycle = str(episode.get("completion_state") or "Unknown").replace("_", " ").title()
+    return f"Episode {ordinal} · {bounds} · {lifecycle}"
 
 
-def _render_episode_diagnostic(episode: dict | None, video_name: str) -> None:
-    st.markdown("## Episode diagnostic · Path B")
-    st.caption(
-        "Persisted diagnostics are produced by the independent worker. The Streamlit page only reads saved results."
+def _select_episode(
+    video_id: str | None,
+    event_id: str | None,
+    event: dict | None,
+) -> dict | None:
+    """Select an episode with a readable label while retaining its persisted ID."""
+    if not video_id or not event_id or not isinstance(event, dict):
+        set_active_episode(None)
+        return None
+    try:
+        pedestrian_id = int(event["pedestrian_track_id"])
+        vehicle_id = int(event["vehicle_track_id"])
+        pair_id = event.get("interaction_id") or make_interaction_id(
+            video_id, pedestrian_id, vehicle_id
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        set_active_episode(None)
+        st.info("This legacy interaction has no track-pair identity for episode lookup.")
+        return None
+
+    selection_hash = hashlib.sha1(f"{video_id}|{pair_id}".encode("utf-8")).hexdigest()[:12]
+    widget_key = f"selected_episode_{selection_hash}"
+    persisted_episodes = list_episodes_for_interaction(video_id, str(pair_id))
+    if not persisted_episodes:
+        set_active_episode(None)
+        st.session_state.pop(widget_key, None)
+        st.info(
+            "No persisted episode is associated with this interaction. Legacy pair-level "
+            "events remain available; episode diagnostics require a saved episode."
+        )
+        return None
+
+    episodes = matching_episodes_for_event(
+        event,
+        persisted_episodes,
+        interaction_id=str(pair_id),
     )
+    if not episodes:
+        set_active_episode(None)
+        st.session_state.pop(widget_key, None)
+        st.info(
+            "No persisted episode covers this event's closest-approach frame. "
+            "Event-level evidence remains selected; episode diagnostics are unavailable."
+        )
+        return None
+
+    ordinals = {
+        str(row["episode_id"]): ordinal
+        for ordinal, row in enumerate(persisted_episodes, start=1)
+    }
+    options = {
+        _episode_label(ordinals[str(row["episode_id"])], row): str(row["episode_id"])
+        for row in episodes
+    }
+    episodes_by_id = {str(row["episode_id"]): row for row in episodes}
+    active_episode_id = get_active_episode()
+    if active_episode_id not in episodes_by_id:
+        active_episode_id = (
+            str(episodes[0]["episode_id"]) if len(episodes) == 1 else None
+        )
+        set_active_episode(active_episode_id)
+    placeholder = "Choose matching episode"
+    active_label = (
+        next(
+            label for label, episode_id in options.items()
+            if episode_id == active_episode_id
+        )
+        if active_episode_id is not None
+        else placeholder
+    )
+    option_labels = list(options)
+    if len(episodes) > 1:
+        option_labels.insert(0, placeholder)
+    if st.session_state.get(widget_key) != active_label:
+        st.session_state[widget_key] = active_label
+
+    def update_active_episode():
+        selected = st.session_state.get(widget_key)
+        set_active_episode(options.get(selected))
+
+    selected_label = st.selectbox(
+        "Select episode",
+        option_labels,
+        key=widget_key,
+        on_change=update_active_episode,
+        help="The same episode selection is used on Causal Analysis and Counterfactual Analysis.",
+    )
+    selected_id = options.get(selected_label)
+    set_active_episode(selected_id)
+    if selected_id is None:
+        st.info("More than one episode covers this event frame. Select the matching episode to view its diagnostics.")
+        return None
+    return episodes_by_id[selected_id]
+
+
+def _load_episode_diagnostic(episode: dict | None) -> dict:
     if episode is None:
-        return
+        return {
+            "status": "UNAVAILABLE",
+            "message": "Select a persisted episode to view its causal diagnostic.",
+            "job": None,
+            "result": None,
+        }
+    if episode.get("snapshot_id") is None:
+        return {
+            "status": "UNAVAILABLE",
+            "message": "No diagnostic snapshot is available for this episode.",
+            "job": None,
+            "result": None,
+        }
+    if episode.get("completion_state") != "COMPLETE":
+        return {
+            "status": "UNAVAILABLE",
+            "message": "This episode is not complete; a diagnostic result is not available.",
+            "job": None,
+            "result": None,
+        }
+
+    if episode.get("source_analysis_version") != SUPPORTED_SOURCE_ANALYSIS_VERSION:
+        return {
+            "status": "UNAVAILABLE",
+            "message": "This episode uses an older or incompatible analysis version. Reanalyse the video to generate current diagnostics.",
+            "job": None,
+            "result": None,
+        }
+
+    bundle = get_episode_diagnostic_bundle(
+        episode["snapshot_id"],
+        diagnostic_version=DEFAULT_DIAGNOSTIC_VERSION,
+        model_version=MODEL_VERSION,
+    )
+    job = bundle["job"]
+    if job is None:
+        return {
+            "status": "PENDING",
+            "message": "No diagnostic job is recorded yet. The independent worker discovers eligible episodes.",
+            "job": None,
+            "result": None,
+        }
+
+    status = str(job.get("status") or "UNKNOWN").upper()
+    if status in {"PENDING", "QUEUED", "AWAITING"}:
+        return {
+            "status": "PENDING",
+            "message": "The episode diagnostic is queued and waiting for the worker.",
+            "job": job,
+            "result": None,
+        }
+    if status == "RUNNING":
+        return {
+            "status": "RUNNING",
+            "message": "The episode diagnostic is currently being calculated.",
+            "job": job,
+            "result": None,
+        }
+    if status == "FAILED":
+        return {
+            "status": "FAILED",
+            "message": _safe_job_error(job.get("error_message")),
+            "job": job,
+            "result": None,
+        }
+    if status != "COMPLETE":
+        return {
+            "status": status,
+            "message": "The diagnostic status is not recognized; no result is displayed.",
+            "job": job,
+            "result": None,
+        }
+    if job.get("job_id") is None:
+        return {
+            "status": "UNAVAILABLE",
+            "message": "The completed diagnostic job has no result identifier.",
+            "job": job,
+            "result": None,
+        }
+
+    persisted = bundle["result"]
+    result = persisted.get("result_data") if isinstance(persisted, dict) else None
+    if not isinstance(result, dict) or not result:
+        return {
+            "status": "UNAVAILABLE",
+            "message": "The job is marked complete, but no persisted diagnostic result was found.",
+            "job": job,
+            "result": None,
+        }
+    if result.get("model_version") != MODEL_VERSION:
+        return {
+            "status": "UNAVAILABLE",
+            "message": "The saved diagnostic model version is incompatible.",
+            "job": job,
+            "result": None,
+        }
+
+    return {
+        "status": "COMPLETE",
+        "message": causal_reason_statement(result),
+        "job": job,
+        "result": result,
+    }
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _baseline_metrics(result: dict | None) -> dict:
+    if not isinstance(result, dict):
+        return {}
+    derived = result.get("derived_factors")
+    if not isinstance(derived, dict):
+        return {}
+    baseline = derived.get("baseline_metrics")
+    return baseline if isinstance(baseline, dict) else {}
+
+
+def _metric_text(value: object, precision: int, unit: str) -> str:
+    number = _finite_number(value)
+    return f"{number:.{precision}f}{unit}" if number is not None else "Unavailable"
+
+
+
+
+
+
+
+
+def _render_selected_interaction(
+    event: dict,
+    diagnostic: dict,
+) -> None:
+    diagnostic_result = diagnostic.get("result")
+    baseline = _baseline_metrics(diagnostic_result)
+    event_risk_score = _metric_text(event.get("risk_score"), 3, "")
+    episode_risk_score = _metric_text(baseline.get("risk_score"), 3, "")
+    event_risk_level = str(event.get("risk_level") or "Unavailable")
+    episode_risk_level = str(baseline.get("risk_level") or "Unavailable")
+    timestamp = event.get("time", "Unavailable")
 
     with st.container(border=True):
-        st.markdown("### Episode details")
-        st.write(f"Video: {video_name}")
-        st.write(f"Pair: {episode.get('interaction_id', 'Unavailable')} · Episode: {episode.get('episode_id', 'Unavailable')}")
-        st.write(
-            f"Pedestrian track {episode.get('pedestrian_track_id', 'Unavailable')} · "
-            f"Vehicle track {episode.get('vehicle_track_id', 'Unavailable')}"
+        st.markdown("### Selected interaction")
+        st.markdown(
+            f"**Pedestrian:** {escape(str(event.get('pedestrian_track_id', 'Unavailable')))}"
+            f" &nbsp;&nbsp; **Vehicle:** {escape(str(event.get('vehicle_track_id', 'Unavailable')))}"
+            f" &nbsp;&nbsp; **Event timestamp:** {escape(str(timestamp))} s",
+            unsafe_allow_html=True,
         )
-        start_time = episode.get("start_time_seconds")
-        end_time = episode.get("end_time_seconds")
-        start_text = f"{start_time:.3f} s" if isinstance(start_time, (int, float)) else "Unavailable"
-        end_text = f"{end_time:.3f} s" if isinstance(end_time, (int, float)) else "Unavailable"
-        st.write(
-            f"Start: frame {episode.get('start_frame', 'Unavailable')} · {start_text}  "
-            f"End: frame {episode.get('end_frame', 'Unavailable')} · {end_text}"
+        episode_col, event_col = st.columns(2, gap="medium")
+        with episode_col:
+            st.metric("Episode diagnostic risk score", episode_risk_score)
+            st.caption(f"Episode diagnostic classification: {episode_risk_level}")
+        with event_col:
+            st.metric("Event-level risk score", event_risk_score)
+            st.caption(f"Event-level classification: {event_risk_level}")
+        st.caption(
+            "These are separately persisted rule-based scores; each classification belongs only to its own score."
         )
-        st.write(
-            f"Close reason: {episode.get('close_reason') or 'Unavailable'} · "
-            f"Completion: {episode.get('completion_state') or 'Unknown'}"
-        )
-        snapshot_id = episode.get("snapshot_id")
-        if snapshot_id is None:
-            st.warning(
-                "No immutable diagnostic snapshot is available for this episode. "
-                "Incomplete episodes are not eligible for Path B jobs."
-            )
-            return
-        st.success(f"Snapshot available · ID {snapshot_id}")
-        st.caption(f"Input fingerprint (SHA-256): {episode.get('input_fingerprint', 'Unavailable')}")
-
-        if episode.get("completion_state") != "COMPLETE":
-            st.warning("This episode is not complete; no diagnostic result is displayed or scheduled.")
-            return
-
-        job = get_causal_diagnostic_job_for_snapshot(snapshot_id)
-        if st.button("Refresh diagnostic status", key=f"refresh_causal_job_{snapshot_id}"):
-            st.rerun()
-        if job is None:
-            st.info("No job is recorded for this snapshot yet. The independent worker discovers eligible snapshots.")
-            return
-
-        status = str(job.get("status", "UNKNOWN"))
-        st.markdown(f"**Job status:** {status}")
-        st.caption(f"Attempts: {job.get('attempts', 0)} / {job.get('max_attempts', 'Unavailable')}")
-        if status == "FAILED" and job.get("error_message"):
-            safe_error = _safe_job_error(job["error_message"])
-            st.warning(f"Last error: {safe_error}")
-        if status != "COMPLETE":
-            return
-
-        persisted = get_causal_diagnostic_result(job["job_id"])
-        if persisted is None:
-            st.warning("The job is marked complete, but no persisted diagnostic result was found.")
-            return
-        result = persisted.get("result_data") or {}
-        diagnostic_recommendations = result.get("recommendations", [])
-        candidate_recommendations = [
-            item for item in diagnostic_recommendations
-            if isinstance(item, dict)
-            and item.get("category") == "counterfactual_suggestion"
-        ] if isinstance(diagnostic_recommendations, list) else []
-        scenarios = (
-            list_counterfactual_scenario_results(job["job_id"])
-            if candidate_recommendations else []
-        )
-        supported = validated_counterfactual_recommendations(
-            candidate_recommendations, scenarios
-        )
-        st.markdown("### Persisted diagnostic explanation")
-        st.info(
-            "This deterministic kinematic diagnostic is not a validated causal-effect model. "
-            "Its rule-based score is not a collision probability. Values remain in image-plane "
-            "units unless a calibrated physical scale is explicitly available."
-        )
-        for heading, explanation in _path_b_explanation(result, supported):
-            st.markdown(f"**{heading}**  \n{explanation}")
-
-        with st.expander("Measured evidence and derived kinematics"):
-            st.json({
-                "measured_factors": result.get("measured_factors", {}),
-                "derived_factors": result.get("derived_factors", {}),
-            })
-        with st.expander("Assumptions, unavailable factors, and causal relationships"):
-            st.markdown("**Assumed factors**")
-            for item in result.get("assumed_factors", []):
-                if isinstance(item, dict):
-                    st.write(f"{item.get('name', 'Assumption')}: {item.get('description', item.get('value', ''))}")
-            st.markdown("**Unavailable factors**")
-            for item in result.get("unavailable_factors", []):
-                if isinstance(item, dict):
-                    st.write(f"{item.get('name', 'Context')}: {item.get('reason', 'Unavailable')}")
-            st.markdown("**Causal relationships in the deterministic model**")
-            for item in result.get("causal_relationships", []):
-                if isinstance(item, dict):
-                    st.write(f"{item.get('from', [])} → {item.get('to', 'Unavailable')}: {item.get('interpretation', '')}")
-        limitations = result.get("limitations", [])
-        if limitations:
-            with st.expander("Diagnostic limitations"):
-                for item in limitations:
-                    st.write(f"• {item}")
-
-        if supported:
-            st.markdown("### Evidence-based recommendations")
-            for item in supported:
-                st.markdown(f"**{item['scenario']}**")
-                st.write(item["evidence"])
-                st.write(item.get("recommendation", ""))
-                if item.get("qualification"):
-                    st.caption(item["qualification"])
 
 
-def render() -> None:
-    page_header(
-        "Causal Analysis",
-        "Video-grounded interaction evidence and an explicitly proposed causal structure",
-    )
-    event_id, event = event_selector()
-    video_id = get_active_video()
-    selected_video = get_video(video_id) if video_id else None
+def _render_causal_reasoning(diagnostic: dict, episode: dict | None) -> None:
+    result = diagnostic.get("result")
+    status = str(diagnostic.get("status") or "UNAVAILABLE")
+    message = str(diagnostic.get("message") or "No persisted diagnostic result is available.")
+    display_status = status.replace("_", " ").title()
+    if isinstance(result, dict):
+        calculation_status = str(result.get("calculation_status") or "").upper()
+        if calculation_status == "INSUFFICIENT_DATA":
+            display_status = "Insufficient movement data"
+        elif calculation_status == "CPA_UNAVAILABLE":
+            display_status = "Closest-approach estimate unavailable"
 
-    if selected_video:
-        with st.expander("Selected video · original and bounding-box output"):
-            render_video_pair(selected_video)
-    if not event:
-        st.info("Choose an analyzed video and interaction to inspect its evidence.")
-        return
-
-    episode = episode_selector(video_id, event_id, event)
-
+    st.markdown("## Causal Reasoning")
     st.markdown(
         f"""
-        <div class="cg-causal-hero">
-          <div>
-            <div class="cg-kicker">Selected interaction · {escape(str(event_id))}</div>
-            <div class="cg-causal-hero-title">{escape(str(event.get('interaction', 'Unavailable')))}</div>
-            <div class="cg-causal-hero-sub">Video time {escape(str(event.get('time', 'Unavailable')))} s
-              · Pedestrian track {escape(str(event.get('pedestrian_track_id', 'Unavailable')))}
-              · Vehicle track {escape(str(event.get('vehicle_track_id', 'Unavailable')))}</div>
+        <div style="
+            background:linear-gradient(135deg,rgba(8,45,51,.98),rgba(12,35,49,.98));
+            border:1px solid rgba(45,212,191,.48);
+            border-radius:16px;
+            padding:1.25rem 1.4rem;
+            box-shadow:0 12px 30px rgba(0,0,0,.2);
+        ">
+          <div style="color:#5eead4;font-size:.8rem;font-weight:750;letter-spacing:.08em;text-transform:uppercase">
+            CAUSAL EXPLANATION
           </div>
-          <div class="cg-causal-risk {escape(str(event.get('risk_level', 'low')).lower())}">
-            <span>{escape(str(event.get('risk_level', 'Unavailable')))} risk</span>
-            <strong>{escape(f"{event['risk_score']:.2f}" if event.get('risk_score') is not None else "Unavailable")}</strong>
-            <small>Rule-based R</small>
+          <div style="color:#f8fafc;font-size:1.2rem;font-weight:620;line-height:1.65;margin-top:.45rem">
+            {escape(message)}
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    st.caption(f"Diagnostic status: {display_status}")
 
-    _render_episode_diagnostic(
-        episode,
-        selected_video.get("original_name", "Selected video") if selected_video else "Selected video",
-    )
+    if episode and episode.get("snapshot_id") is not None:
+        if st.button(
+            "Refresh diagnostic status",
+            key=f"refresh_causal_job_{episode['snapshot_id']}",
+        ):
+            st.rerun()
 
-    st.markdown(
-        "<div class='cg-section-heading'>Proposed causal structure</div>"
-        "<p class='cg-section-copy'>This is a proposed, unvalidated SCM. Arrows show stated assumptions and "
-        "calculation flow; they do not establish causal effects.</p>",
-        unsafe_allow_html=True,
+
+def _render_key_evidence(result: dict | None) -> None:
+    baseline = _baseline_metrics(result)
+    derived = result.get("derived_factors", {}) if isinstance(result, dict) else {}
+    closing_rate = baseline.get("closing_rate_px_per_second")
+    if closing_rate is None and isinstance(derived, dict):
+        closing_rate = derived.get("closing_rate_px_per_second")
+    metric_specs = (
+        ("Estimated time to collision (TTC)", baseline.get("ttc_seconds"), 2, " s"),
+        ("Estimated time to closest approach (tCPA)", baseline.get("t_cpa_seconds"), 2, " s"),
+        ("Projected closest separation (dCPA)", baseline.get("d_cpa_px"), 1, " px"),
+        ("Relative closing rate", closing_rate, 1, " px/s"),
     )
+    st.markdown("## Key supporting evidence")
+    for row_start in (0, 2):
+        columns = st.columns(2, gap="medium")
+        for column, (label, value, precision, unit) in zip(
+            columns, metric_specs[row_start:row_start + 2]
+        ):
+            with column:
+                st.metric(label, _metric_text(value, precision, unit))
+    st.caption("Image-plane estimates; risk score is not a collision probability.")
+
+
+def _render_technical_sections(
+    selected_video: dict | None,
+    event: dict,
+    diagnostic: dict,
+) -> None:
+    result = diagnostic.get("result")
+    with st.expander(
+        "View original and tracked video",
+        expanded=False,
+        key="causal_video_expander",
+        on_change="rerun",
+    ) as video_section:
+        if video_section.open:
+            if selected_video:
+                render_video_pair(selected_video)
+            else:
+                st.info("No video is selected.")
+
+    with st.expander(
+        "View detailed technical evidence",
+        expanded=False,
+        key="causal_technical_expander",
+        on_change="rerun",
+    ) as technical_section:
+        if technical_section.open:
+            st.markdown("**Selected event factors and risk components**")
+            st.markdown(_event_evidence_table(event), unsafe_allow_html=True)
+            st.plotly_chart(
+                _risk_component_figure(event),
+                width="stretch",
+                config={"displayModeBar": False},
+            )
+            st.markdown("**Persisted episode measurement coverage**")
+            if isinstance(result, dict):
+                measured = result.get("measured_factors")
+                measured = measured if isinstance(measured, dict) else {}
+                for subject, label in (("pedestrian", "Pedestrian"), ("vehicle", "Vehicle")):
+                    details = measured.get(subject)
+                    details = details if isinstance(details, dict) else {}
+                    observations = details.get("observations")
+                    if isinstance(observations, list):
+                        st.write(f"{label}: {len(observations)} recorded position observations.")
+                derived = result.get("derived_factors")
+                derived = derived if isinstance(derived, dict) else {}
+                observation_count = derived.get("synchronized_observation_count")
+                if isinstance(observation_count, int) and not isinstance(observation_count, bool):
+                    st.write(f"Synchronized observations used by the diagnostic: {observation_count}.")
+                velocity_method = derived.get("velocity_estimation_method")
+                if velocity_method:
+                    st.write(f"Velocity estimation: {velocity_method}")
+                baseline = _baseline_metrics(result)
+                if "pet_seconds" in baseline:
+                    st.write(
+                        "Episode diagnostic estimated PET: "
+                        f"{_metric_text(baseline.get('pet_seconds'), 3, ' s')}."
+                    )
+                for key, label in (
+                    ("pedestrian_velocity_at_episode_start_px_per_second", "Pedestrian start velocity"),
+                    ("vehicle_velocity_at_episode_start_px_per_second", "Vehicle start velocity"),
+                ):
+                    if key in derived:
+                        velocity = derived.get(key)
+                        velocity_text = (
+                            f"({_metric_text(velocity[0], 2, '')}, {_metric_text(velocity[1], 2, '')}) px/s"
+                            if isinstance(velocity, (list, tuple)) and len(velocity) == 2
+                            else "Unavailable"
+                        )
+                        st.write(f"{label}: {velocity_text}.")
+            else:
+                st.info("No persisted episode measurements are available.")
+
+def _render_empty_technical_sections(selected_video: dict | None) -> None:
+    with st.expander(
+        "View original and tracked video",
+        expanded=False,
+        key="causal_video_expander",
+        on_change="rerun",
+    ) as video_section:
+        if video_section.open:
+            if selected_video:
+                render_video_pair(selected_video)
+            else:
+                st.info("No video is selected.")
+    with st.expander(
+        "View detailed technical evidence",
+        expanded=False,
+        key="causal_technical_expander",
+        on_change="rerun",
+    ) as technical_section:
+        if technical_section.open:
+            st.info("Select an analyzed interaction to view its evidence.")
+
+
+@measure_page("page.causal_analysis")
+def render() -> None:
+    begin_page_request()
+    page_header(
+        "Causal Analysis",
+        "Understand why a pedestrian–vehicle interaction was risky.",
+    )
+    video_id = get_active_video()
+    selected_video = get_video_for_request(video_id)
+    event_column, episode_column = st.columns(2, gap="medium")
+    with event_column:
+        event_id, event = event_selector("causal_analysis")
+    with episode_column:
+        episode = _select_episode(video_id, event_id, event)
+    if not event:
+        _render_empty_technical_sections(selected_video)
+        return
+
+    diagnostic = _load_episode_diagnostic(episode)
+    _render_selected_interaction(event, diagnostic)
+    _render_causal_reasoning(diagnostic, episode)
+    _render_key_evidence(diagnostic.get("result"))
+
+    st.markdown("## Proposed causal structure")
     with st.container(border=True):
         st.plotly_chart(
             _proposed_scm_figure(
@@ -523,6 +799,10 @@ def render() -> None:
             ),
             width="stretch",
             config={"displayModeBar": False},
+        )
+        st.caption(
+            "This is a proposed causal structure based on observed movements and stated assumptions; "
+            "the diagram does not prove causal effects."
         )
         st.markdown(
             """
@@ -537,27 +817,6 @@ def render() -> None:
             unsafe_allow_html=True,
         )
 
-    evidence_col, components_col = st.columns([1.15, .85], gap="large")
-    with evidence_col:
-        with st.container(border=True):
-            st.markdown(
-                "<div class='cg-section-heading'>Selected interaction evidence</div>"
-                "<p class='cg-section-copy'>All values below belong to this video and selected track pair.</p>",
-                unsafe_allow_html=True,
-            )
-            st.markdown(_event_evidence_table(event), unsafe_allow_html=True)
-
-    with components_col:
-        with st.container(border=True):
-            st.markdown(
-                "<div class='cg-section-heading'>Risk-factor explanation</div>"
-                "<p class='cg-section-copy'>These are the inputs to the implemented score, not causal feature importance.</p>",
-                unsafe_allow_html=True,
-            )
-            st.plotly_chart(
-                _risk_component_figure(event),
-                width="stretch",
-                config={"displayModeBar": False},
-            )
+    _render_technical_sections(selected_video, event, diagnostic)
 if __name__ == "__main__":
     render()

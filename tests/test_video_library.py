@@ -238,6 +238,87 @@ class MQTTDeliveryTests(PostgreSQLTestCase):
 
 
 class UnifiedInteractionPersistenceTests(PostgreSQLTestCase):
+    def test_analysis_persists_batched_trajectory_rows_with_participant_coordinates(self):
+        video_id = self.video["video_id"]
+        pair_id = f"{video_id}-P1-V2"
+        event = {
+            "event_id": "EV-TRAJECTORY-001",
+            "interaction_id": pair_id,
+            "interaction": "P01 - V02",
+            "pedestrian_track_id": 1,
+            "vehicle_track_id": 2,
+            "time": "0.08",
+            "time_seconds": 0.08,
+            "distance_unit": "px",
+            "speed_unit": "px/s",
+            "calibrated": False,
+            "risk_score": 0.42,
+            "risk_level": "MEDIUM",
+            "pedestrian_path": [
+                [0.0, 10.0, 20.0],
+                [0.04, 11.5, 21.0],
+                [0.08, 13.0, 22.0],
+            ],
+            "vehicle_path": [
+                [0.0, 100.0, 200.0],
+                [0.04, 98.0, 201.0],
+            ],
+        }
+
+        record_analysis(
+            video_id,
+            {
+                "processed_filename": f"{video_id}_tracked.mp4",
+                "model_name": "test-model",
+                "frames_processed": 3,
+                "pedestrian_tracks": 1,
+                "vehicle_tracks": 1,
+                "pedestrian_detections": 3,
+                "vehicle_detections": 2,
+                "events": [event],
+            },
+        )
+
+        with postgres_library._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT td.road_user_type, td.point_index,
+                       td.timestamp_seconds, td.x_coordinate, td.y_coordinate
+                FROM interaction_events AS e
+                JOIN trajectory_data AS td USING (interaction_id)
+                WHERE e.stable_interaction_id = %s AND e.event_id = %s
+                ORDER BY td.road_user_type, td.point_index
+                """,
+                (pair_id, event["event_id"]),
+            ).fetchall()
+
+        self.assertEqual(len(rows), 5)
+        expected = {
+            "PEDESTRIAN": [
+                (0, 0.0, 10.0, 20.0),
+                (1, 0.04, 11.5, 21.0),
+                (2, 0.08, 13.0, 22.0),
+            ],
+            "VEHICLE": [
+                (0, 0.0, 100.0, 200.0),
+                (1, 0.04, 98.0, 201.0),
+            ],
+        }
+        actual = {
+            road_user: [
+                (
+                    row["point_index"],
+                    row["timestamp_seconds"],
+                    row["x_coordinate"],
+                    row["y_coordinate"],
+                )
+                for row in rows
+                if row["road_user_type"] == road_user
+            ]
+            for road_user in expected
+        }
+        self.assertEqual(actual, expected)
+
     def test_live_final_and_mqtt_records_share_identity_without_merging_scores(self):
         video_id = self.video["video_id"]
         stable_id = f"{video_id}-P1-V2"
@@ -696,6 +777,91 @@ class CausalDiagnosticPersistenceTests(PostgreSQLTestCase):
         self.assertNotIn(snapshot_id, {row["snapshot_id"] for row in remaining})
         self.assertEqual(job["snapshot_id"], snapshot["snapshot_id"])
 
+    def test_job_claim_and_retrieval_filter_versions(self):
+        snapshot_id, _, _ = self._completed_snapshot()
+
+        old_job = schedule_causal_diagnostic_job(
+            snapshot_id, "filter-test-v1", "model-v1"
+        )
+        new_job = schedule_causal_diagnostic_job(
+            snapshot_id, "filter-test-v2", "model-v2"
+        )
+
+        with postgres_library._connect() as connection:
+            connection.execute(
+                """UPDATE causal_diagnostic_jobs
+                   SET available_at = now() + interval '1 day'
+                   WHERE status = 'QUEUED' AND job_id NOT IN (%s, %s)""",
+                (old_job["job_id"], new_job["job_id"]),
+            )
+            connection.execute(
+                """UPDATE causal_diagnostic_jobs
+                   SET available_at = now() - interval '2 seconds'
+                   WHERE job_id = %s""",
+                (old_job["job_id"],),
+            )
+            connection.execute(
+                """UPDATE causal_diagnostic_jobs
+                   SET available_at = now() - interval '1 second'
+                   WHERE job_id = %s""",
+                (new_job["job_id"],),
+            )
+            eligible_jobs = connection.execute(
+                """SELECT job_id, status, available_at,
+                          available_at <= now() AS is_available,
+                          attempts < max_attempts AS attempts_remain
+                   FROM causal_diagnostic_jobs
+                   WHERE job_id IN (%s, %s)""",
+                (old_job["job_id"], new_job["job_id"]),
+            ).fetchall()
+            unrelated_available = connection.execute(
+                """SELECT COUNT(*) AS count
+                   FROM causal_diagnostic_jobs
+                   WHERE status = 'QUEUED' AND job_id NOT IN (%s, %s)
+                     AND available_at <= now()""",
+                (old_job["job_id"], new_job["job_id"]),
+            ).fetchone()["count"]
+
+        eligible_by_id = {job["job_id"]: job for job in eligible_jobs}
+        self.assertEqual(eligible_by_id[old_job["job_id"]]["status"], "QUEUED")
+        self.assertEqual(eligible_by_id[new_job["job_id"]]["status"], "QUEUED")
+        self.assertTrue(eligible_by_id[old_job["job_id"]]["is_available"])
+        self.assertTrue(eligible_by_id[new_job["job_id"]]["is_available"])
+        self.assertTrue(eligible_by_id[old_job["job_id"]]["attempts_remain"])
+        self.assertTrue(eligible_by_id[new_job["job_id"]]["attempts_remain"])
+        self.assertLess(
+            eligible_by_id[old_job["job_id"]]["available_at"],
+            eligible_by_id[new_job["job_id"]]["available_at"],
+        )
+        self.assertEqual(unrelated_available, 0)
+
+        retrieved = postgres_library.get_causal_diagnostic_job_for_snapshot(
+            snapshot_id,
+            diagnostic_version="filter-test-v2",
+            model_version="model-v2",
+        )
+        self.assertEqual(retrieved["job_id"], new_job["job_id"])
+
+        missing = postgres_library.get_causal_diagnostic_job_for_snapshot(
+            snapshot_id,
+            diagnostic_version="filter-test-v2",
+            model_version="model-v1",
+        )
+        self.assertIsNone(missing)
+
+        claimed = claim_causal_diagnostic_job(
+            "version-test-worker",
+            diagnostic_version="filter-test-v2",
+            model_version="model-v2",
+        )
+
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["job_id"], new_job["job_id"])
+        self.assertEqual(
+            get_causal_diagnostic_job(old_job["job_id"])["status"],
+            "QUEUED",
+        )
+
     def test_concurrent_job_claims_and_fencing_token_lease_recovery(self):
         snapshot_id, _, _ = self._completed_snapshot()
         job = schedule_causal_diagnostic_job(snapshot_id, "scm-v1", "model-v3")
@@ -795,6 +961,121 @@ class CausalDiagnosticPersistenceTests(PostgreSQLTestCase):
             [("lower-speed", "v1"), ("lower-speed", "v2")],
         )
         self.assertEqual(get_causal_diagnostic_job(job["job_id"])["status"], "COMPLETE")
+
+    def test_v2_completion_requires_three_distinct_scenarios(self):
+        snapshot_id, _, _ = self._completed_snapshot()
+
+        job = schedule_causal_diagnostic_job(
+            snapshot_id,
+            "episode-diagnostics-v2",
+            "deterministic-image-plane-kinematic-scm-v2",
+        )
+
+        worker_id = "v2-completion-worker"
+
+        claim = claim_causal_diagnostic_job(
+            worker_id,
+            diagnostic_version="episode-diagnostics-v2",
+            model_version="deterministic-image-plane-kinematic-scm-v2",
+        )
+
+        self.assertEqual(claim["job_id"], job["job_id"])
+        token = claim["fencing_token"]
+
+        record_causal_diagnostic_result(
+            job["job_id"],
+            {"calculation_status": "COMPLETE"},
+            worker_id=worker_id,
+            fencing_token=token,
+        )
+
+        required = [
+            ("reduced_vehicle_speed", "episode-counterfactual-v2"),
+            ("earlier_braking", "episode-counterfactual-v2"),
+            ("alternative_pedestrian_crossing_time", "episode-counterfactual-v2"),
+        ]
+
+        with self.assertRaisesRegex(VideoLibraryError, "v2 contract"):
+            complete_causal_diagnostic_job(
+                job["job_id"], worker_id, token, []
+            )
+
+        with self.assertRaisesRegex(VideoLibraryError, "v2 contract"):
+            complete_causal_diagnostic_job(
+                job["job_id"], worker_id, token, required
+            )
+
+        for name, version in required:
+            record_counterfactual_scenario_result(
+                job["job_id"],
+                name,
+                version,
+                {},
+                {"status": "NOT_EVALUATED"},
+                worker_id=worker_id,
+                fencing_token=token,
+            )
+
+        with self.assertRaisesRegex(VideoLibraryError, "v2 contract"):
+            complete_causal_diagnostic_job(
+                job["job_id"], worker_id, token,
+                [required[0], required[0], required[2]],
+            )
+
+        self.assertEqual(
+            get_causal_diagnostic_job(job["job_id"])["status"],
+            "RUNNING",
+        )
+
+        complete_causal_diagnostic_job(
+            job["job_id"], worker_id, token, required
+        )
+
+        self.assertEqual(
+            get_causal_diagnostic_job(job["job_id"])["status"],
+            "COMPLETE",
+        )
+
+    def test_v2_insufficient_data_completes_without_scenarios(self):
+        snapshot_id, _, _ = self._completed_snapshot()
+
+        job = schedule_causal_diagnostic_job(
+            snapshot_id,
+            "episode-diagnostics-v2",
+            "deterministic-image-plane-kinematic-scm-v2",
+        )
+
+        worker_id = "v2-insufficient-worker"
+
+        claim = claim_causal_diagnostic_job(
+            worker_id,
+            diagnostic_version="episode-diagnostics-v2",
+            model_version="deterministic-image-plane-kinematic-scm-v2",
+        )
+
+        self.assertEqual(claim["job_id"], job["job_id"])
+        token = claim["fencing_token"]
+
+        record_causal_diagnostic_result(
+            job["job_id"],
+            {"calculation_status": "INSUFFICIENT_DATA"},
+            worker_id=worker_id,
+            fencing_token=token,
+        )
+
+        complete_causal_diagnostic_job(
+            job["job_id"], worker_id, token, []
+        )
+
+        self.assertEqual(
+            get_causal_diagnostic_job(job["job_id"])["status"],
+            "COMPLETE",
+        )
+
+        self.assertEqual(
+            list_counterfactual_scenario_results(job["job_id"]),
+            [],
+        )
 
     def test_concurrent_scheduling_returns_one_job(self):
         snapshot_id, _, _ = self._completed_snapshot()
