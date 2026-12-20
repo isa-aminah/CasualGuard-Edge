@@ -9,18 +9,43 @@ from html import escape
 import plotly.graph_objects as go
 import streamlit as st
 
+from app.interaction_identity import interaction_id as make_interaction_id
+from app.request_cache import get_video_for_request
+
+
 def event_label(event_id: str, event: dict) -> str:
     return f"{event_id} — {event['interaction']} ({event['time']}s)"
 
 
-def event_selector() -> tuple[str | None, dict | None]:
+def _event_interaction_id(video_id: str | None, event: dict) -> str | None:
+    value = event.get("interaction_id")
+    if value:
+        return str(value)
+    if not video_id:
+        return None
+    try:
+        return make_interaction_id(
+            video_id,
+            int(event["pedestrian_track_id"]),
+            int(event["vehicle_track_id"]),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def event_selector(page_id: str = "shared") -> tuple[str | None, dict | None]:
     """Display events from the selected video's saved analysis."""
-    from active_video import get_active_event, get_active_video, set_active_event
+    from active_video import (
+        event_selector_widget_key,
+        get_active_event,
+        get_active_video,
+        set_active_event,
+    )
     from app.video_processing import ANALYSIS_VERSION, MODEL_WEIGHTS
-    from video_library import analysis_is_current, get_video
+    from video_library import analysis_is_current
 
     video_id = get_active_video()
-    video = get_video(video_id) if video_id else None
+    video = get_video_for_request(video_id)
     analysis = video.get("analysis") if video else None
     if (
         analysis
@@ -39,6 +64,7 @@ def event_selector() -> tuple[str | None, dict | None]:
         else {}
     )
     if not events:
+        set_active_event(None)
         if video and video.get("analysis"):
             st.warning("This video has outdated analysis. Rerun YOLO + ByteTrack to refresh its events.")
         elif video:
@@ -47,23 +73,46 @@ def event_selector() -> tuple[str | None, dict | None]:
             st.info("Upload and analyze a video to generate interaction events.")
         return None, None
 
-    labels = {event_label(event_id, event): event_id for event_id, event in events.items()}
+    options = list(events)
     current = get_active_event()
-    options = list(labels)
-    default_event = current if current in events else max(
-        events,
-        key=lambda event_id: (
-            events[event_id].get("ttc") is not None,
-            events[event_id].get("risk_score", 0),
-        ),
+    widget_key = event_selector_widget_key(video_id, page_id)
+    widget_event = st.session_state.get(widget_key)
+    if current in events:
+        selected_default = current
+    elif widget_event in events:
+        selected_default = widget_event
+    else:
+        selected_default = max(
+            events,
+            key=lambda event_id: (
+                isinstance(events[event_id].get("risk_score"), (int, float)),
+                events[event_id].get("risk_score")
+                if isinstance(events[event_id].get("risk_score"), (int, float))
+                else float("-inf"),
+            ),
+        )
+    if widget_event != selected_default:
+        st.session_state[widget_key] = selected_default
+
+    def update_active_event() -> None:
+        selected = st.session_state.get(widget_key)
+        if selected in events:
+            set_active_event(
+                selected,
+                _event_interaction_id(video_id, events[selected]),
+            )
+
+    selected_id = st.selectbox(
+        "Select Event",
+        options,
+        format_func=lambda value: event_label(value, events[value]),
+        key=widget_key,
+        on_change=update_active_event,
     )
-    default_index = next(i for i, label in enumerate(options) if labels[label] == default_event)
-    widget_key = f"selected_event_{video_id or 'none'}"
-    if widget_key in st.session_state and st.session_state[widget_key] not in labels:
-        del st.session_state[widget_key]
-    selected_label = st.selectbox("Select Event", options, index=default_index, key=widget_key)
-    selected_id = labels[selected_label]
-    set_active_event(selected_id)
+    set_active_event(
+        selected_id,
+        _event_interaction_id(video_id, events[selected_id]),
+    )
     return selected_id, events[selected_id]
 
 
@@ -74,6 +123,7 @@ def episode_selector(
 ) -> dict | None:
     """Select a persisted episode while sharing its ID across analysis pages."""
     from active_video import get_active_episode, set_active_episode
+    from app.episode_assessments import matching_episodes_for_event
     from app.interaction_identity import interaction_id as make_interaction_id
     from video_library import list_episodes_for_interaction
 
@@ -91,43 +141,86 @@ def episode_selector(
         st.info("This legacy interaction has no track-pair identity for episode lookup.")
         return None
 
-    episodes = list_episodes_for_interaction(video_id, str(pair_id))
-    if not episodes:
+    selection_hash = hashlib.sha1(
+        f"{video_id}|{pair_id}".encode("utf-8")
+    ).hexdigest()[:12]
+    widget_key = f"selected_episode_{selection_hash}"
+    persisted_episodes = list_episodes_for_interaction(video_id, str(pair_id))
+    if not persisted_episodes:
         set_active_episode(None)
+        st.session_state.pop(widget_key, None)
         st.info(
             "No persisted episode is associated with this interaction. Legacy pair-level "
             "events remain available above; episode diagnostics require a saved episode."
         )
         return None
 
+    episodes = matching_episodes_for_event(
+        event,
+        persisted_episodes,
+        interaction_id=str(pair_id),
+    )
+    if not episodes:
+        set_active_episode(None)
+        st.session_state.pop(widget_key, None)
+        st.info(
+            "No persisted episode covers this event's closest-approach frame. "
+            "Episode diagnostics are unavailable for this event."
+        )
+        return None
+
     episode_map = {str(row["episode_id"]): row for row in episodes}
+    ordinals = {
+        str(row["episode_id"]): ordinal
+        for ordinal, row in enumerate(persisted_episodes, start=1)
+    }
     active_episode_id = get_active_episode()
     if active_episode_id not in episode_map:
-        active_episode_id = str(episodes[0]["episode_id"])
+        active_episode_id = (
+            str(episodes[0]["episode_id"]) if len(episodes) == 1 else None
+        )
+        set_active_episode(active_episode_id)
     labels = {}
     for episode_id, row in episode_map.items():
         lifecycle = row.get("completion_state") or "UNKNOWN"
         start_frame = row.get("start_frame", "?")
         end_frame = row.get("end_frame")
         bounds = f"frames {start_frame}–{end_frame}" if end_frame is not None else f"from frame {start_frame}"
-        labels[f"{episode_id} · {bounds} · {lifecycle}"] = episode_id
+        labels[
+            f"Episode {ordinals[episode_id]} · {bounds} · {lifecycle}"
+        ] = episode_id
+    placeholder = "Choose matching episode"
     option_labels = list(labels)
-    active_label = next(label for label in option_labels if labels[label] == active_episode_id)
-    selection_hash = hashlib.sha1(
-        f"{video_id}|{pair_id}".encode("utf-8")
-    ).hexdigest()[:12]
-    widget_key = f"selected_episode_{selection_hash}"
-    if widget_key in st.session_state and st.session_state[widget_key] not in labels:
-        del st.session_state[widget_key]
+    if len(episodes) > 1:
+        option_labels.insert(0, placeholder)
+    active_label = next(
+        (
+            label for label, identifier in labels.items()
+            if identifier == active_episode_id
+        ),
+        placeholder,
+    )
+    if st.session_state.get(widget_key) != active_label:
+        st.session_state[widget_key] = active_label
+
+    def update_active_episode() -> None:
+        set_active_episode(labels.get(st.session_state.get(widget_key)))
+
     selected_label = st.selectbox(
         "Select near-miss episode",
         option_labels,
-        index=option_labels.index(active_label),
         key=widget_key,
+        on_change=update_active_episode,
         help="The same episode selection is used on Causal Analysis and Counterfactual Analysis.",
     )
-    selected_id = labels[selected_label]
+    selected_id = labels.get(selected_label)
     set_active_episode(selected_id)
+    if selected_id is None:
+        st.info(
+            "More than one episode covers this event frame. Select the matching "
+            "episode to view its diagnostics."
+        )
+        return None
     return episode_map[selected_id]
 
 
@@ -392,6 +485,7 @@ def show_actual_video(video: dict) -> None:
     """Display the uploaded video and only show a current playable detection output."""
     from app.video_processing import MODEL_WEIGHTS
     from video_library import analysis_is_current, processed_path, source_path
+    from app.performance import file_size_bytes, measure_call
 
     original_path = source_path(video)
     annotated_path = processed_path(video)
@@ -400,7 +494,23 @@ def show_actual_video(video: dict) -> None:
     with original_col:
         st.markdown("<div class='cg-title'>Original video</div>", unsafe_allow_html=True)
         if original_path.is_file():
-            st.video(str(original_path))
+            playback_path = (
+                original_path.parent.parent
+                / "playback"
+                / f"{original_path.stem}_h264.mp4"
+            )
+            if playback_path.is_file():
+                measure_call(
+                    "media.original_video",
+                    lambda: st.video(str(playback_path)),
+                    payload_size_bytes=file_size_bytes(playback_path),
+                )
+            else:
+                measure_call(
+                    "media.original_video",
+                    lambda: st.video(str(original_path)),
+                    payload_size_bytes=file_size_bytes(original_path),
+                )
         else:
             st.error("The uploaded video is missing from server storage.")
     with tracked_col:
@@ -409,7 +519,11 @@ def show_actual_video(video: dict) -> None:
             unsafe_allow_html=True,
         )
         if current_analysis and annotated_path:
-            st.video(str(annotated_path))
+            measure_call(
+                "media.tracked_video",
+                lambda: st.video(str(annotated_path)),
+                payload_size_bytes=file_size_bytes(annotated_path),
+            )
         elif video.get("analysis"):
             st.warning("The saved output is outdated or not browser-compatible. Rerun YOLO + ByteTrack.")
         else:

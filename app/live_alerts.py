@@ -175,7 +175,12 @@ class IncrementalRiskEvaluator:
         for pedestrian_id, pedestrian_path in pedestrians.items():
             for vehicle_id, vehicle_path in vehicles.items():
                 pair = (pedestrian_id, vehicle_id)
-                metrics = calculate_cpa_metrics(pedestrian_path, vehicle_path)
+                metrics = calculate_cpa_metrics(
+                    pedestrian_path,
+                    vehicle_path,
+                    eligible_only=True,
+                    minimum_risk_score=self.minimum_risk_score,
+                )
                 if (
                     metrics is None
                     or not qualifies_near_miss(metrics)

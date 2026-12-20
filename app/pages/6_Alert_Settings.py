@@ -7,8 +7,10 @@ import streamlit as st
 from active_video import get_active_video
 from alerting import HIGH_RISK_THRESHOLD, evaluate_video_alert
 from app.video_processing import MODEL_WEIGHTS, risk_level
+from app.performance import measure_page
+from app.request_cache import begin_page_request, get_video_for_request
 from navigation import page_header
-from video_library import analysis_is_current, get_video
+from video_library import analysis_is_current
 
 
 def _recommendations(alert: dict, event: dict | None) -> list[str]:
@@ -42,9 +44,11 @@ def _recommendations(alert: dict, event: dict | None) -> list[str]:
     return []
 
 
+@measure_page("page.alert_status")
 def render() -> None:
+    begin_page_request()
     video_id = get_active_video()
-    video = get_video(video_id) if video_id else None
+    video = get_video_for_request(video_id)
     video_name = video.get("original_name", "No video selected") if video else "No video selected"
     page_header(
         "Alert Status",
@@ -70,6 +74,10 @@ def render() -> None:
     st.markdown(
         f"<div class='cg-alert-status {status_class}'>{escape(status)}</div>",
         unsafe_allow_html=True,
+    )
+    st.caption(
+        "Alert status reflects whether a calculated rule-based risk threshold is met; "
+        "it does not confirm MQTT delivery or physical ESP32 activation."
     )
 
     if event is not None:

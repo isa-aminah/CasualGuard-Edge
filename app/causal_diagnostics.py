@@ -9,8 +9,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from app.braking import braking_displacement
-from app.counterfactual_engine import _simulate
+from app.counterfactual_engine import (
+    _simulate,
+    SimulationUnavailableError,
+)
 from app.episode_inputs import verify_episode_input_fingerprint
 from app.interaction_identity import (
     episode_identity as make_episode_identity,
@@ -21,6 +23,7 @@ from app.video_processing import (
     RISK_DISTANCE_SCALE_PX,
     TTC_MAX_SECONDS,
     _velocity_at,
+    _velocity_samples,
     calculate_cpa_metrics,
     calculate_pet,
     qualifies_near_miss,
@@ -28,8 +31,7 @@ from app.video_processing import (
 )
 
 
-MODEL_VERSION = "deterministic-image-plane-kinematic-scm-v1"
-SCENARIO_VERSION = "episode-counterfactual-v1"
+from app.versions import MODEL_VERSION, SCENARIO_VERSION
 ZERO_INTERVENTION_TOLERANCE = 1e-9
 _SNAPSHOT_FINGERPRINT_FIELDS = (
     "video_id", "interaction_id", "episode_id", "source_analysis_version",
@@ -67,6 +69,11 @@ def _read_snapshot(snapshot: dict) -> tuple[dict, list[list[float]], list[list[f
         start_time = _finite_number(snapshot["start_time_seconds"], "Episode start time")
         end_frame = int(snapshot["end_frame"])
         end_time = _finite_number(snapshot["end_time_seconds"], "Episode end time")
+        context_start_frame = int(snapshot["context_start_frame"])
+        context_start_time = _finite_number(
+            snapshot["context_start_time_seconds"],
+            "Context start time",
+        )
         track_data = snapshot["track_data"]
         pedestrian_data = track_data["pedestrian"]
         vehicle_data = track_data["vehicle"]
@@ -91,13 +98,19 @@ def _read_snapshot(snapshot: dict) -> tuple[dict, list[list[float]], list[list[f
         raise ValueError("Snapshot episode identity does not match its pair and start frame.")
     if start_frame < 0 or end_frame < start_frame or start_time < 0 or end_time < start_time:
         raise ValueError("Episode snapshot bounds are invalid.")
+    if (
+        context_start_frame < 0
+        or context_start_frame > start_frame
+        or context_start_time < 0
+        or context_start_time > start_time
+    ):
+        raise ValueError("Episode snapshot context bounds are invalid.")
     if not isinstance(units, dict) or units.get("time") != "s" or units.get("position") != "px":
         raise ValueError("Snapshot units must identify seconds and image-plane pixels.")
 
     def parse_track(observations: object, label: str) -> tuple[list[list[float]], list[dict]]:
         if not isinstance(observations, list):
             raise ValueError(f"{label} observations must be a list.")
-        path: list[list[float]] = []
         measured: list[dict] = []
         for item in observations:
             if not isinstance(item, dict):
@@ -109,10 +122,17 @@ def _read_snapshot(snapshot: dict) -> tuple[dict, list[list[float]], list[list[f
                 y = _finite_number(item["y_px"], f"{label} y position")
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
-            if frame < 0 or timestamp < 0:
+            if not (
+                context_start_frame <= frame <= end_frame
+                and context_start_time <= timestamp <= end_time
+            ):
                 continue
-            point = [timestamp, x, y]
-            path.append(point)
+
+            if timestamp < start_time:
+                if frame >= start_frame:
+                    continue
+            elif frame < start_frame:
+                continue
             record = {"frame": frame, "time_seconds": timestamp, "position_px": [x, y]}
             box = item.get("box_px")
             if isinstance(box, list) and len(box) == 4:
@@ -123,10 +143,52 @@ def _read_snapshot(snapshot: dict) -> tuple[dict, list[list[float]], list[list[f
                 record["detection_confidence"] = _finite_number(confidence, f"{label} confidence")
             measured.append(record)
 
-        path.sort(key=lambda point: point[0])
-        measured.sort(key=lambda item: (item["frame"], item["time_seconds"]))
-        if any(right[0] <= left[0] for left, right in zip(path, path[1:])):
-            raise ValueError(f"{label} timestamps must be unique and increasing.")
+        by_frame = {}
+        by_time = {}
+
+        for record in measured:
+            frame = record["frame"]
+            timestamp = record["time_seconds"]
+
+            if frame in by_frame:
+                if by_frame[frame] != record:
+                    raise ValueError(
+                        f"{label} has conflicting observations "
+                        "for the same frame."
+                    )
+                continue
+
+            if timestamp in by_time:
+                raise ValueError(
+                    f"{label} has multiple frames "
+                    "with the same timestamp."
+                )
+
+            by_frame[frame] = record
+            by_time[timestamp] = record
+
+        measured = sorted(
+            by_frame.values(),
+            key=lambda item: item["frame"],
+        )
+
+        if any(
+            right["time_seconds"] <= left["time_seconds"]
+            for left, right in zip(measured, measured[1:])
+        ):
+            raise ValueError(
+                f"{label} timestamps must increase "
+                "with recorded frame numbers."
+            )
+
+        path = [
+            [
+                record["time_seconds"],
+                *record["position_px"],
+            ]
+            for record in measured
+        ]
+
         return path, measured
 
     pedestrian_path, pedestrian_measured = parse_track(pedestrian_observations, "Pedestrian")
@@ -143,17 +205,50 @@ def _read_snapshot(snapshot: dict) -> tuple[dict, list[list[float]], list[list[f
 
 
 def _synchronized_paths(
-    pedestrian_path: list[list[float]],
-    vehicle_path: list[list[float]],
+    pedestrian_measured: list[dict],
+    vehicle_measured: list[dict],
+    start_frame: int,
+    end_frame: int,
     start_time: float,
+    end_time: float,
 ) -> tuple[list[list[float]], list[list[float]]]:
-    vehicle_by_time = {point[0]: point for point in vehicle_path}
-    pairs = [
-        (pedestrian, vehicle_by_time[pedestrian[0]])
-        for pedestrian in pedestrian_path
-        if pedestrian[0] >= start_time and pedestrian[0] in vehicle_by_time
-    ]
-    return [pair[0] for pair in pairs], [pair[1] for pair in pairs]
+
+    vehicle_by_sample = {
+        (item["frame"], item["time_seconds"]): item
+        for item in vehicle_measured
+    }
+
+    pedestrian_path = []
+    vehicle_path = []
+
+    for pedestrian in pedestrian_measured:
+        frame = pedestrian["frame"]
+        timestamp = pedestrian["time_seconds"]
+
+        if not (
+            start_frame <= frame <= end_frame
+            and start_time <= timestamp <= end_time
+        ):
+            continue
+
+        vehicle = vehicle_by_sample.get(
+            (frame, timestamp)
+        )
+
+        if vehicle is None:
+            continue
+
+        pedestrian_path.append([
+            timestamp,
+            *pedestrian["position_px"],
+        ])
+
+        vehicle_path.append([
+            timestamp,
+            *vehicle["position_px"],
+        ])
+
+    return pedestrian_path, vehicle_path
 
 
 def _median_detection_radius(measured: list[dict]) -> float | None:
@@ -195,6 +290,8 @@ def _measurement_pack(
 ) -> dict:
     if cpa is None:
         return {
+            "frame_time_seconds": None,
+            "risk_level": None,
             "t_cpa_seconds": None,
             "d_cpa_px": None,
             "ttc_seconds": None,
@@ -233,6 +330,44 @@ def _measurement_pack(
         "vehicle_speed_px_per_second": speed,
     }
 
+def _validate_measurements(measurements: dict) -> None:
+    for key, value in measurements.items():
+        if key == "risk_level" or value is None:
+            continue
+
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(
+                f"Invalid scenario measurement: {key}"
+            )
+
+    for key in (
+        "risk_score",
+        "risk_time_component",
+        "risk_distance_component",
+    ):
+        value = measurements.get(key)
+
+        if value is not None and not 0.0 <= value <= 1.0:
+            raise ValueError(
+                f"Risk measurement outside [0, 1]: {key}"
+            )
+
+    score = measurements.get("risk_score")
+    category = measurements.get("risk_level")
+
+    if score is None:
+        if category is not None:
+            raise ValueError(
+                "Unavailable risk cannot have a risk category."
+            )
+    elif category != risk_level(score):
+        raise ValueError(
+            "Risk category does not match risk score."
+        )
 
 def _differences(baseline: dict, scenario: dict) -> dict:
     output = {}
@@ -261,6 +396,36 @@ def _scenario_record(
     input_fingerprint: str,
     status: str = "AVAILABLE",
 ) -> dict:
+    if name not in {
+        "reduced_vehicle_speed",
+        "earlier_braking",
+        "alternative_pedestrian_crossing_time",
+    }:
+        raise ValueError("Unknown diagnostic scenario.")
+
+    if status not in {"AVAILABLE", "NOT_EVALUATED"}:
+        raise ValueError("Invalid scenario availability status.")
+
+    _validate_measurements(baseline)
+
+    if counterfactual is not None:
+        _validate_measurements(counterfactual)
+
+        if set(baseline) != set(counterfactual):
+            raise ValueError(
+                "Baseline and counterfactual measurement fields differ."
+            )
+
+    comparable = (
+        counterfactual is not None
+        and baseline.get("risk_score") is not None
+        and counterfactual.get("risk_score") is not None
+    )
+
+    if (status == "AVAILABLE") != comparable:
+        raise ValueError(
+            "Scenario status does not match measurement availability."
+        )
     differences = _differences(baseline, counterfactual or {}) if counterfactual is not None else {
         key: None for key in baseline
     }
@@ -312,70 +477,6 @@ def _scenario_explanation(name: str, baseline: dict, counterfactual: dict | None
         "This deterministic calculation is not a collision probability or a validated causal effect."
     )
 
-
-def _braking_paths(
-    pedestrian_path: list[list[float]],
-    vehicle_path: list[list[float]],
-    delay_seconds: float,
-    deceleration_px_s2: float,
-) -> tuple[list[list[float]], list[list[float]]] | None:
-    """Apply constant image-plane deceleration using the capped braking helper."""
-    if delay_seconds == 0.0 and deceleration_px_s2 == 0.0:
-        return [point[:] for point in pedestrian_path], [point[:] for point in vehicle_path]
-
-    if not vehicle_path:
-        return None
-    braking_time = vehicle_path[0][0] + delay_seconds
-    position = _position_on_path(vehicle_path, braking_time)
-    velocity = _velocity_on_path(vehicle_path, braking_time)
-    if position is None or velocity is None:
-        return None
-    speed = math.hypot(*velocity)
-    if speed <= 0:
-        return None
-    direction = (velocity[0] / speed, velocity[1] / speed)
-    simulated_vehicle = []
-    for timestamp, x, y in vehicle_path:
-        if timestamp < braking_time:
-            simulated_vehicle.append([timestamp, x, y])
-            continue
-        elapsed = timestamp - braking_time
-        distance = braking_displacement(speed, deceleration_px_s2, elapsed)
-        simulated_vehicle.append([
-            timestamp,
-            position[0] + direction[0] * distance,
-            position[1] + direction[1] * distance,
-        ])
-    return [point[:] for point in pedestrian_path], simulated_vehicle
-
-
-def _position_on_path(path: list[list[float]], timestamp: float) -> tuple[float, float] | None:
-    if timestamp < path[0][0] or timestamp > path[-1][0]:
-        return None
-    for before, after in zip(path, path[1:]):
-        if before[0] <= timestamp <= after[0]:
-            duration = after[0] - before[0]
-            if duration <= 0:
-                return None
-            fraction = (timestamp - before[0]) / duration
-            return (
-                before[1] + (after[1] - before[1]) * fraction,
-                before[2] + (after[2] - before[2]) * fraction,
-            )
-    return None
-
-
-def _velocity_on_path(path: list[list[float]], timestamp: float) -> tuple[float, float] | None:
-    for before, after in zip(path, path[1:]):
-        if before[0] <= timestamp <= after[0] and after[0] > before[0]:
-            duration = after[0] - before[0]
-            return (
-                (after[1] - before[1]) / duration,
-                (after[2] - before[2]) / duration,
-            )
-    return None
-
-
 def _recommendations(scenarios: list[dict], baseline: dict) -> list[dict]:
     recommendations = []
     if baseline.get("ttc_seconds") is not None and baseline["ttc_seconds"] <= TTC_MAX_SECONDS:
@@ -394,15 +495,25 @@ def _recommendations(scenarios: list[dict], baseline: dict) -> list[dict]:
     for scenario in scenarios:
         delta = scenario.get("risk_score_difference")
         separation_change = scenario.get("metric_differences", {}).get("d_cpa_px")
-        improved = isinstance(delta, (int, float)) and delta < -ZERO_INTERVENTION_TOLERANCE
+        improved = (
+            isinstance(delta, (int, float))
+            and not isinstance(delta, bool)
+            and math.isfinite(delta)
+            and -1.0 <= delta < -ZERO_INTERVENTION_TOLERANCE
+        )
         if scenario.get("scenario_name") in {
             "earlier_braking", "alternative_pedestrian_crossing_time"
         }:
-            improved = improved and isinstance(separation_change, (int, float)) and (
-                separation_change > ZERO_INTERVENTION_TOLERANCE
+            improved = (
+                improved
+                and isinstance(separation_change, (int, float))
+                and not isinstance(separation_change, bool)
+                and math.isfinite(separation_change)
+                and separation_change > ZERO_INTERVENTION_TOLERANCE
             )
         if (
             scenario.get("status") == "AVAILABLE"
+            and scenario.get("scenario_name") in suggestions
             and improved
         ):
             recommendations.append({
@@ -439,7 +550,12 @@ def calculate_episode_diagnostics(
 
     data, full_pedestrian, full_vehicle, measured_pedestrian, measured_vehicle = _read_snapshot(snapshot)
     pedestrian_path, vehicle_path = _synchronized_paths(
-        full_pedestrian, full_vehicle, data["start_time_seconds"]
+        measured_pedestrian,
+        measured_vehicle,
+        data["start_frame"],
+        data["end_frame"],
+        data["start_time_seconds"],
+        data["end_time_seconds"],
     )
     shared_observation_count = len(pedestrian_path)
     base_output = {
@@ -490,9 +606,30 @@ def calculate_episode_diagnostics(
             "calculation_status": "INSUFFICIENT_DATA",
         }
 
-    baseline_cpa = calculate_cpa_metrics(pedestrian_path, vehicle_path)
+    synchronized_times = {
+        point[0] for point in pedestrian_path
+    }
+
+    synchronized_pedestrian_measured = [
+        item
+        for item in measured_pedestrian
+        if item["time_seconds"] in synchronized_times
+    ]
+
+    synchronized_vehicle_measured = [
+        item
+        for item in measured_vehicle
+        if item["time_seconds"] in synchronized_times
+    ]
+
+    baseline_cpa = calculate_cpa_metrics(
+        pedestrian_path, vehicle_path
+    )
+
     conflict_zone = _estimated_conflict_zone(
-        baseline_cpa, measured_pedestrian, measured_vehicle
+        baseline_cpa,
+        synchronized_pedestrian_measured,
+        synchronized_vehicle_measured,
     )
     baseline_measurements = _measurement_pack(
         baseline_cpa, pedestrian_path, vehicle_path, conflict_zone
@@ -500,6 +637,13 @@ def calculate_episode_diagnostics(
     derived_factors: dict[str, Any] = {
         "synchronized_observation_count": shared_observation_count,
         "baseline_metrics": baseline_measurements,
+        "measurement_difference_definition": (
+            "Counterfactual measurement minus baseline measurement. "
+            "Baseline and counterfactual CPA candidates may occur "
+            "at different timestamps. Vehicle speed differences "
+            "therefore compare the respective CPA-reference speeds "
+            "and do not necessarily represent a same-time speed change."
+        ),
         "rule_score_parameters": {
             "time_scale_seconds": TTC_MAX_SECONDS,
             "distance_scale_px": RISK_DISTANCE_SCALE_PX,
@@ -507,12 +651,34 @@ def calculate_episode_diagnostics(
             "distance_weight": 0.5,
         },
         "velocity_estimation_method": (
-            "Existing local least-squares image-plane velocity fit with a 0.5 s window; "
-            "pre-episode context is used when it falls within that fit window."
+            "Local least-squares image-plane velocity fit "
+            "using a centered 0.5 s window, with adjacent "
+            "observations as a fallback when fewer than "
+            "two samples are available within the window."
         ),
+        "velocity_reference_definitions": {
+            "episode_start_velocity": (
+                "Estimated at the first synchronized episode "
+                "observation using available participant "
+                "trajectory context."
+            ),
+            "cpa_reference_velocity": (
+                "Estimated at the selected CPA candidate "
+                "timestamp using synchronized episode "
+                "observations only."
+            ),
+            "vehicle_speed_px_per_second": (
+                "Magnitude of vehicle velocity at the "
+                "respective baseline or counterfactual "
+                "CPA candidate timestamp."
+            ),
+        },
     }
 
     first_episode_time = pedestrian_path[0][0]
+    derived_factors[
+        "episode_start_velocity_reference_time_seconds"
+    ] = first_episode_time
     first_pedestrian_index = next(
         (i for i, point in enumerate(full_pedestrian) if point[0] == first_episode_time),
         None,
@@ -536,20 +702,33 @@ def calculate_episode_diagnostics(
         list(vehicle_start_velocity) if vehicle_start_velocity is not None else None
     )
     derived_factors["episode_start_velocity_uses_pre_episode_context"] = any(
-        point[0] < first_episode_time and first_episode_time - point[0] <= 0.25
-        for point in (*full_pedestrian, *full_vehicle)
+        point[0] < data["start_time_seconds"]
+        for path, index, velocity in (
+            (
+                full_pedestrian,
+                first_pedestrian_index,
+                pedestrian_start_velocity,
+            ),
+            (
+                full_vehicle,
+                first_vehicle_index,
+                vehicle_start_velocity,
+            ),
+        )
+        if index is not None and velocity is not None
+        for point in _velocity_samples(path, index)
     )
 
     relative = None
     if baseline_cpa is not None:
         cpa_time = baseline_cpa["frame_time"]
-        ped_index = next((i for i, point in enumerate(full_pedestrian) if point[0] == cpa_time), None)
-        veh_index = next((i for i, point in enumerate(full_vehicle) if point[0] == cpa_time), None)
+        ped_index = next((i for i, point in enumerate(pedestrian_path) if point[0] == cpa_time), None)
+        veh_index = next((i for i, point in enumerate(vehicle_path) if point[0] == cpa_time), None)
         if ped_index is not None and veh_index is not None:
-            ped_velocity = _velocity_at(full_pedestrian, ped_index)
-            veh_velocity = _velocity_at(full_vehicle, veh_index)
-            ped_position = next(point[1:] for point in full_pedestrian if point[0] == cpa_time)
-            veh_position = next(point[1:] for point in full_vehicle if point[0] == cpa_time)
+            ped_velocity = _velocity_at(pedestrian_path, ped_index)
+            veh_velocity = _velocity_at(vehicle_path, veh_index)
+            ped_position = next(point[1:] for point in pedestrian_path if point[0] == cpa_time)
+            veh_position = next(point[1:] for point in vehicle_path if point[0] == cpa_time)
             if ped_velocity is not None and veh_velocity is not None:
                 relative = {
                     "frame_time_seconds": cpa_time,
@@ -567,8 +746,9 @@ def calculate_episode_diagnostics(
                 "radius_px": conflict_zone[1],
             },
             "description": (
-                "Uses the existing deterministic method: CPA midpoint and median "
-                "detection-box radii. The zone remains fixed for each what-if scenario."
+                "Uses the baseline CPA midpoint and median detection-box "
+                "radii from synchronized episode observations only. "
+                "The zone remains fixed for each what-if scenario."
             ),
         })
     if baseline_measurements["pet_seconds"] is None:
@@ -585,9 +765,15 @@ def calculate_episode_diagnostics(
             "method": "Existing signed occupancy-gap calculation in an estimated CPA/bounding-box conflict zone.",
         }
 
+    pedestrian_pre_context = [
+        point
+        for point in full_pedestrian
+        if point[0] < data["start_time_seconds"]
+    ]
+
     event = {
-        "pedestrian_path": full_pedestrian,
-        "vehicle_path": full_vehicle,
+        "pedestrian_path": pedestrian_pre_context + pedestrian_path,
+        "vehicle_path": vehicle_path,
         "time_seconds": data["start_time_seconds"],
         "conflict_zone": (
             {"center": list(conflict_zone[0]), "radius": conflict_zone[1]}
@@ -598,12 +784,12 @@ def calculate_episode_diagnostics(
     scenario_configs = [
         ("reduced_vehicle_speed", "Reduce vehicle speed", reduction, "A percentage reduction in vehicle image-plane displacement from the episode window start."),
         ("earlier_braking", "Earlier braking", (brake_delay, deceleration), "Braking begins after the configured delay and follows constant deceleration in a straight image-plane direction."),
-        ("alternative_pedestrian_crossing_time", "Alternative pedestrian timing", time_shift, "Pedestrian positions are interpolated only within recorded samples; out-of-range times are omitted."),
+        ("alternative_pedestrian_crossing_time", "Alternative pedestrian timing", time_shift, "Pedestrian positions are interpolated only within recorded samples; the scenario is not evaluated if the complete baseline observation window cannot be preserved."),
     ]
 
-    # Existing engine calculations are reused for displacement scaling and
-    # observed-sample pedestrian timing. Interactive page behavior is untouched.
+    # Reuse the common counterfactual engine for all three interventions.
     for scenario_name, engine_name, intervention, assumption in scenario_configs:
+        unavailable_reason = None
         params: dict
         if scenario_name == "reduced_vehicle_speed":
             params = {"vehicle_displacement_reduction_percent": reduction}
@@ -613,8 +799,9 @@ def calculate_episode_diagnostics(
                     simulated["scenario"]["cpa"], simulated["scenario_pedestrian"],
                     simulated["scenario_vehicle"], conflict_zone,
                 )
-            except ValueError:
+            except SimulationUnavailableError as exc:
                 counterfactual = None
+                unavailable_reason = str(exc)
         elif scenario_name == "alternative_pedestrian_crossing_time":
             params = {"pedestrian_time_shift_seconds": time_shift}
             try:
@@ -623,35 +810,70 @@ def calculate_episode_diagnostics(
                     simulated["scenario"]["cpa"], simulated["scenario_pedestrian"],
                     simulated["scenario_vehicle"], conflict_zone,
                 )
-            except ValueError:
+            except SimulationUnavailableError as exc:
                 counterfactual = None
+                unavailable_reason = str(exc)
         else:
             params = {
                 "braking_delay_seconds": brake_delay,
                 "assumed_deceleration_px_per_second_squared": deceleration,
                 "deceleration_units": "image-plane px/s^2",
             }
-            simulated_paths = _braking_paths(
-                pedestrian_path, vehicle_path, brake_delay, deceleration
-            )
-            if simulated_paths is None:
-                counterfactual = None
-            else:
-                simulated_pedestrian, simulated_vehicle = simulated_paths
-                cpa = calculate_cpa_metrics(simulated_pedestrian, simulated_vehicle)
+            try:
+                simulated = _simulate(
+                    event,
+                    engine_name,
+                    (brake_delay, deceleration),
+                    data["start_time_seconds"],
+                )
                 counterfactual = _measurement_pack(
-                    cpa, simulated_pedestrian, simulated_vehicle, conflict_zone
+                    simulated["scenario"]["cpa"],
+                    simulated["scenario_pedestrian"],
+                    simulated["scenario_vehicle"],
+                    conflict_zone,
+                )
+            except SimulationUnavailableError as exc:
+                counterfactual = None
+                unavailable_reason = str(exc)
+
+        if (
+            counterfactual is None
+            or baseline_measurements.get("risk_score") is None
+            or counterfactual.get("risk_score") is None
+        ):
+            status = "NOT_EVALUATED"
+        else:
+            status = "AVAILABLE"
+
+        limitations = []
+
+        if status == "NOT_EVALUATED":
+            if baseline_measurements.get("risk_score") is None:
+                limitations.append(
+                    "Baseline CPA and rule-based risk score "
+                    "could not be established."
                 )
 
-        status = "AVAILABLE" if counterfactual is not None else "NOT_EVALUATED"
-        limitations = []
-        if counterfactual is None:
-            limitations.append("The requested intervention could not be evaluated within the recorded synchronized trajectory bounds.")
+            if unavailable_reason is not None:
+                limitations.append(unavailable_reason)
+
+            elif counterfactual is None or counterfactual.get("risk_score") is None:
+                limitations.append(
+                    "Counterfactual CPA and rule-based risk score "
+                    "could not be established."
+                )
+
         if scenario_name == "earlier_braking":
             limitations.append("Deceleration is an explicit image-plane assumption, not a measured vehicle braking capability.")
-        explanation = _scenario_explanation(
-            engine_name, baseline_measurements, counterfactual
-        )
+        if status == "NOT_EVALUATED":
+            explanation = (
+                f"{engine_name} could not be evaluated. "
+                + " ".join(limitations)
+            )
+        else:
+            explanation = _scenario_explanation(
+                engine_name, baseline_measurements, counterfactual
+            )
         scenario_records.append(_scenario_record(
             scenario_name, params, baseline_measurements, counterfactual,
             [assumption], limitations, explanation,
@@ -690,8 +912,9 @@ def calculate_episode_diagnostics(
                 },
                 "explanation": (
                     f"At the selected candidate frame, the observed relative motion has a derived closing rate of "
-                    f"{baseline_cpa['closing_rate']:.2f} px/s; this feeds the rule's "
-                    f"time-related component ({baseline_cpa['time_risk']:.3f})."
+                    f"{baseline_cpa['closing_rate']:.2f} px/s. "
+                    "The rule's time-related risk component is calculated "
+                    f"from tCPA ({baseline_cpa['time_risk']:.3f})."
                 ),
             })
         if baseline_measurements["pet_seconds"] is not None:

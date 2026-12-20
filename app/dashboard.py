@@ -7,14 +7,18 @@ import streamlit as st
 
 from active_video import get_active_video, set_active_video
 from app.components import html_table, status_badge
+from app.performance import measure_page
+from app.request_cache import (
+    begin_page_request,
+    get_video_for_request,
+    list_videos_for_request,
+)
 from app.video_processing import MODEL_WEIGHTS
 from app.video_views import render_video_pair
 from navigation import page_header
 from video_library import (
     analysis_is_current,
     get_causal_diagnostic_queue_summary,
-    get_video,
-    list_videos,
 )
 
 
@@ -86,10 +90,28 @@ def _analytics_charts(events: list[dict]) -> None:
                 hover_name="interaction",
                 hover_data={"event_id": True, "risk_score": ":.2f", "t_cpa": ":.2f", "d_cpa": ":.1f"},
                 color_discrete_map={"High": "#fb7185", "Medium": "#fbbf24", "Low": "#34d399"},
-                labels={"t_cpa": "Time to CPA (s)", "d_cpa": "Projected CPA distance (px)", "risk_level": "Risk"},
+                labels={"t_cpa": "tCPA (s)", "d_cpa": "Projected dCPA (px)", "risk_level": "Risk"},
             )
-            figure.add_vline(x=3, line_dash="dash", line_color="#a78bfa", annotation_text="3 s threshold")
-            figure.add_hline(y=80, line_dash="dash", line_color="#38bdf8", annotation_text="80 px event limit")
+            figure.add_vline(
+                x=3,
+                line_dash="dash",
+                line_color="#a78bfa",
+                annotation_text="tCPA threshold · 3 s",
+                annotation_position="top right",
+                annotation_yshift=10,
+                annotation_font=dict(color="#f1f5f9", size=11),
+                annotation_bgcolor="rgba(8,15,28,.92)",
+            )
+            figure.add_hline(
+                y=80,
+                line_dash="dash",
+                line_color="#38bdf8",
+                annotation_text="dCPA event limit · 80 px",
+                annotation_position="bottom left",
+                annotation_xshift=8,
+                annotation_font=dict(color="#f1f5f9", size=11),
+                annotation_bgcolor="rgba(8,15,28,.92)",
+            )
             figure.update_layout(
                 title=dict(text="Closest-point-of-approach map", font=dict(color="#f8fafc", size=17)),
                 height=350,
@@ -100,13 +122,21 @@ def _analytics_charts(events: list[dict]) -> None:
                 xaxis=dict(gridcolor="rgba(148,163,184,.22)", tickfont=dict(color="#dbeafe", size=12)),
                 yaxis=dict(gridcolor="rgba(148,163,184,.22)", tickfont=dict(color="#dbeafe", size=12)),
             )
+            figure.update_xaxes(
+                title_font=dict(color="#e2e8f0"),
+                tickfont=dict(color="#dbeafe", size=12),
+            )
+            figure.update_yaxes(
+                title_font=dict(color="#e2e8f0"),
+                tickfont=dict(color="#dbeafe", size=12),
+            )
             st.plotly_chart(figure, width="stretch", config={"displayModeBar": False})
 
         with components_col:
             ordered = sorted(events, key=lambda event: event["risk_score"], reverse=True)[:12]
             figure = go.Figure()
             figure.add_bar(
-                name="TTC risk component",
+                name="tCPA risk component",
                 x=[event["interaction"] for event in ordered],
                 y=[.5 * event["risk_time_component"] for event in ordered],
                 marker_color="#a78bfa",
@@ -138,7 +168,7 @@ def _analytics_charts(events: list[dict]) -> None:
 
 
 def _active_saved_video() -> dict | None:
-    videos = list_videos()
+    videos = list_videos_for_request()
     if not videos:
         return None
 
@@ -147,7 +177,7 @@ def _active_saved_video() -> dict | None:
     if active_id not in video_ids:
         active_id = videos[0]["video_id"]
         set_active_video(active_id)
-    return get_video(active_id)
+    return get_video_for_request(active_id)
 
 
 def _render_path_b_summary() -> None:
@@ -164,7 +194,9 @@ def _render_path_b_summary() -> None:
             column.metric(label, counts.get(key, 0))
 
 
+@measure_page("page.dashboard")
 def render() -> None:
+    begin_page_request()
     page_header("Real-Time Near-Miss Detection", "Monitor pedestrians, vehicles and near-miss events in real time")
 
     # --------------------------------------------------

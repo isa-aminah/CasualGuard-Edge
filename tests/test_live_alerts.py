@@ -84,7 +84,7 @@ class IncrementalRiskEvaluatorTests(unittest.TestCase):
 
         with patch(
             "app.live_alerts.calculate_cpa_metrics",
-            side_effect=lambda *_args: metrics if qualifying["value"] else None,
+            side_effect=lambda *_args, **_kwargs: metrics if qualifying["value"] else None,
         ), patch(
             "app.live_alerts.qualifies_near_miss",
             side_effect=lambda result: result is not None,

@@ -1,9 +1,11 @@
 import copy
 import unittest
+from app.episode_inputs import build_episode_inputs
 
 from app.episode_assessments import (
     build_episode_final_assessments,
     event_frame_in_episode_bounds,
+    matching_episodes_for_event,
 )
 from app.interaction_identity import episode_identity, interaction_id
 from video_library_postgres import (
@@ -66,6 +68,45 @@ class EpisodeFinalAssessmentTests(unittest.TestCase):
         self.assertEqual((result["interaction_id"], result["episode_id"]), (PAIR_ID, make_episode()["episode_id"]))
         self.assertTrue(20 <= result["closest_frame"] <= 40)
         self.assertGreater(result["metrics"]["closing_rate"], 0)
+
+    def test_assessment_uses_recorded_frame_not_reconstructed_frame(self):
+        tracks = make_tracks()
+
+        for track in tracks.values():
+            for row in track["observations"]:
+                row["frame"] += 100
+
+        episode = make_episode(
+            start=120,
+            end=140,
+            start_time=2.0,
+            end_time=4.0,
+        )
+
+        result = self.assess(episode, tracks)
+
+        self.assertEqual(result["status"], "QUALIFIED")
+
+        frame_by_time = {
+            row["time"]: row["frame"]
+            for row in tracks[PED_ID]["observations"]
+        }
+
+        reference_time = result["metrics"]["frame_time"]
+
+        self.assertEqual(
+            result["closest_frame"],
+            frame_by_time[reference_time],
+        )
+
+        self.assertNotEqual(
+            result["closest_frame"],
+            round(reference_time * 10),
+        )
+
+        self.assertTrue(
+            120 <= result["closest_frame"] <= 140
+        )
 
     def test_episode_receives_non_qualified_assessment(self):
         tracks = make_tracks()
@@ -134,6 +175,31 @@ class EpisodeFinalAssessmentTests(unittest.TestCase):
             {"interaction_id": "another-pair", "closest_frame": 30}, episode
         ))
 
+    def test_event_matches_only_the_episode_containing_its_closest_frame(self):
+        episodes = [
+            make_episode(start=20, end=30, start_time=2, end_time=3),
+            make_episode(start=40, end=50, start_time=4, end_time=5),
+        ]
+        matches = matching_episodes_for_event(
+            {"closest_frame": 45},
+            episodes,
+            interaction_id=PAIR_ID,
+        )
+        self.assertEqual(
+            [row["episode_id"] for row in matches],
+            [episodes[1]["episode_id"]],
+        )
+
+    def test_event_without_frame_evidence_does_not_match_by_pair_alone(self):
+        episodes = [make_episode()]
+        self.assertEqual(
+            matching_episodes_for_event(
+                {"interaction_id": PAIR_ID},
+                episodes,
+            ),
+            [],
+        )
+
     def test_same_pair_multiple_episodes_get_distinct_assessments(self):
         episodes = [make_episode(20, 30, 2, 3), make_episode(40, 50, 4, 5)]
         results = build_episode_final_assessments(episodes, make_tracks(), fps=10)
@@ -164,7 +230,8 @@ class EpisodeFinalAssessmentTests(unittest.TestCase):
         self.assertEqual(values["role_provenance"], result["role_evidence"])
         self.assertEqual(values["metrics"], result["metrics"])
         self.assertEqual(values["explanation"]["reason"], result["reason"])
-        self.assertEqual(values["assessment_version"], "episode-final-v1")
+        self.assertEqual(values["assessment_version"], "episode-final-v2")
+        self.assertEqual(values["policy_version"], "tcpa-dcpa-closing-rate-v2")
 
     def test_storage_rejects_unknown_status_and_nonfinite_metrics(self):
         result = self.assess(make_episode())
@@ -178,6 +245,166 @@ class EpisodeFinalAssessmentTests(unittest.TestCase):
         with self.assertRaises(VideoLibraryError):
             _episode_assessment_values({**result, "closest_frame": 41})
 
+    def test_mismatched_timestamps_are_insufficient_in_both_components(self):
+        episode = make_episode()
+        tracks = make_tracks()
+
+        for row in tracks[VEH_ID]["observations"]:
+            if 20 < row["frame"] <= 40:
+                row["time"] -= 0.01
+
+        assessment = self.assess(episode, tracks)
+        snapshot = build_episode_inputs(
+            [episode], tracks,
+            source_analysis_version=6,
+            source_model="model",
+        )[0]
+
+        self.assertEqual(
+            assessment["status"], "INSUFFICIENT_DATA"
+        )
+        self.assertEqual(
+            assessment["episode_observation_count"], 1
+        )
+        self.assertEqual(
+            snapshot["completion_state"], "INCOMPLETE"
+        )
+        self.assertIsNone(snapshot["input_fingerprint"])
+
+    def test_conflicting_observations_are_rejected_by_both_components(self):
+        episode = make_episode()
+        tracks = make_tracks()
+
+        duplicate = dict(
+            tracks[PED_ID]["observations"][12]
+        )
+        duplicate["x"] += 20
+        tracks[PED_ID]["observations"].append(duplicate)
+
+        assessment = self.assess(episode, tracks)
+        snapshot = build_episode_inputs(
+            [episode], tracks,
+            source_analysis_version=6,
+            source_model="model",
+        )[0]
+
+        self.assertEqual(
+            assessment["status"], "INSUFFICIENT_DATA"
+        )
+        self.assertEqual(
+            assessment["reason"],
+            "INCONSISTENT_TRACK_OBSERVATIONS",
+        )
+        self.assertEqual(
+            snapshot["completion_state"], "INCOMPLETE"
+        )
+        self.assertEqual(
+            snapshot["incomplete_reason"],
+            "INCONSISTENT_TRACK_OBSERVATIONS",
+        )
+
+    def test_detector_role_conflict_prevents_complete_snapshot(self):
+        episode = make_episode()
+        tracks = make_tracks()
+
+        tracks[PED_ID]["observations"][1]["class_id"] = 2
+
+        assessment = self.assess(episode, tracks)
+        snapshot = build_episode_inputs(
+            [episode], tracks,
+            source_analysis_version=6,
+            source_model="model",
+        )[0]
+
+        self.assertEqual(
+            assessment["status"], "ROLE_CONFLICT"
+        )
+        self.assertEqual(
+            snapshot["completion_state"], "INCOMPLETE"
+        )
+        self.assertEqual(
+            snapshot["incomplete_reason"],
+            "CONFLICTING_ROLE_EVIDENCE",
+        )
+        self.assertIsNone(snapshot["input_fingerprint"])
+
+    def test_classifier_disagreement_prevents_complete_snapshot(self):
+        episode = make_episode()
+        tracks = make_tracks()
+
+        tracks[PED_ID]["role_resolution"] = {
+            "classifier_role": "vehicle",
+        }
+
+        assessment = self.assess(episode, tracks)
+        snapshot = build_episode_inputs(
+            [episode], tracks,
+            source_analysis_version=6,
+            source_model="model",
+        )[0]
+
+        self.assertEqual(
+            assessment["status"], "ROLE_CONFLICT"
+        )
+        self.assertEqual(
+            snapshot["completion_state"], "INCOMPLETE"
+        )
+        self.assertEqual(
+            snapshot["incomplete_reason"],
+            "CONFLICTING_ROLE_EVIDENCE",
+        )
+
+    def test_identical_duplicates_preserve_assessment_metrics(self):
+        episode = make_episode()
+        tracks = make_tracks()
+
+        original = self.assess(episode, tracks)
+
+        duplicate = dict(
+            tracks[PED_ID]["observations"][12]
+        )
+        tracks[PED_ID]["observations"].append(duplicate)
+
+        updated = self.assess(episode, tracks)
+
+        self.assertEqual(
+            original["status"], updated["status"]
+        )
+        self.assertEqual(
+            original["metrics"], updated["metrics"]
+        )
+        self.assertEqual(
+            original["episode_observation_count"],
+            updated["episode_observation_count"],
+        )
+
+    def test_uncertain_participant_role_prevents_complete_snapshot(self):
+        episode = make_episode()
+        tracks = make_tracks()
+
+        for row in tracks[PED_ID]["observations"]:
+            row["class_id"] = 1
+
+        assessment = self.assess(episode, tracks)
+        snapshot = build_episode_inputs(
+            [episode], tracks,
+            source_analysis_version=6,
+            source_model="model",
+        )[0]
+
+        self.assertEqual(
+            assessment["status"], "INSUFFICIENT_DATA"
+        )
+        self.assertEqual(
+            assessment["reason"], "ROAD_USER_ROLE_UNCERTAIN"
+        )
+        self.assertEqual(
+            snapshot["completion_state"], "INCOMPLETE"
+        )
+        self.assertEqual(
+            snapshot["incomplete_reason"],
+            "ROAD_USER_ROLE_UNCERTAIN",
+        )
 
 if __name__ == "__main__":
     unittest.main()

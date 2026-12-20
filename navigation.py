@@ -5,7 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from active_video import get_active_video, initialize, set_active_video
-from video_library import list_videos
+from app.request_cache import list_videos_for_request
 
 
 def render_sidebar(pages: dict[str, st.Page]) -> None:
@@ -24,7 +24,7 @@ def render_sidebar(pages: dict[str, st.Page]) -> None:
             """,
             unsafe_allow_html=True,
         )
-        videos = list_videos()
+        videos = list_videos_for_request()
         if videos:
             options = {video["video_id"]: video for video in videos}
             active_id = get_active_video()
@@ -61,8 +61,8 @@ def render_sidebar(pages: dict[str, st.Page]) -> None:
         st.markdown(
             """
             <div style="margin:1.25rem .45rem 0;color:#cbd5e1;font-size:.8rem">
-              <span style="color:#10b981">●</span> System Online
-              <div style="color:#73849b;font-size:.7rem;margin-top:.25rem">EDGE NODE · LOCAL MONITORING</div>
+              <span style="color:#10b981">●</span> Application Available
+              <div style="color:#aebdd0;font-size:.7rem;margin-top:.25rem">MQTT / ESP32 STATUS · DASHBOARD</div>
             </div>
             """,
             unsafe_allow_html=True,

@@ -51,8 +51,15 @@ def apply_theme() -> None:
         h1 { font-size: clamp(1.75rem, 2.5vw, 2.25rem) !important; margin-bottom: .15rem !important; font-weight: 760 !important; }
         h2 { font-size: 1.3rem !important; }
         p, label, .stCaption { color: #d6e0ec; }
-        [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #aebdd0 !important; }
-        [data-testid="stAlert"] [data-testid="stMarkdownContainer"] p { color: #e2e8f0; }
+        [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #d3deeb !important; }
+        [data-testid="stAlert"] {
+            color: #f1f5f9 !important;
+            border: 1px solid rgba(148, 163, 184, .24);
+        }
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"],
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"] * {
+            color: #f1f5f9 !important;
+        }
         [data-testid="stWidgetLabel"] p, [data-testid="stWidgetLabel"] label { color: #e2e8f0 !important; }
         [data-testid="stTextInput"] input, [data-testid="stNumberInput"] input,
         [data-testid="stTextArea"] textarea { color: #f8fafc !important; }
@@ -118,9 +125,9 @@ def apply_theme() -> None:
         .cg-status.high { color: #fca5a5; background: rgba(239, 68, 68, .14); }
         .cg-status.medium { color: #fcd34d; background: rgba(245, 158, 11, .14); }
         .cg-status.low, .cg-status.online { color: #6ee7b7; background: rgba(16, 185, 129, .14); }
-        .cg-table { border-collapse: collapse; width: 100%; font-size: .9rem; color: #edf2f7; }
+        .cg-table { border-collapse: collapse; width: 100%; min-width: 580px; table-layout: auto; font-size: .9rem; color: #edf2f7; }
         .cg-table th { text-align: left; color: #e2e8f0; background: rgba(30, 51, 74, .9); font-weight: 700; }
-        .cg-table th, .cg-table td { border: 1px solid rgba(100, 135, 170, .17); padding: .67rem .72rem; }
+        .cg-table th, .cg-table td { border: 1px solid rgba(100, 135, 170, .17); padding: .67rem .72rem; white-space: nowrap; }
         .cg-table tr:nth-child(even) td { background: rgba(20, 38, 57, .33); }
         .cg-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
         .cg-callout { border: 1px solid rgba(52, 211, 153, .24); border-radius: 11px; background: rgba(16, 185, 129, .075); padding: .8rem .95rem; color: #c9f5e4; line-height: 1.55; }
@@ -238,6 +245,8 @@ def apply_theme() -> None:
             border: 1px solid var(--border); border-radius: 13px;
             background: linear-gradient(135deg, rgba(17, 28, 43, .86), rgba(12, 21, 34, .9));
         }
+        [data-testid="stExpander"] summary,
+        [data-testid="stExpander"] summary * { color: #e5edf6 !important; }
         [data-testid="stTabs"] [role="tab"] {
             color: #cbd5e1; font-size: .95rem; font-weight: 650;
             border-radius: 10px 10px 0 0; padding: .65rem .9rem;
@@ -385,6 +394,70 @@ def apply_theme() -> None:
         [data-testid="stPlotlyChart"] .js-plotly-plot .annotation-text {
             fill: #e5edf6 !important;
         }
+        div[data-testid="stAppViewContainer"] div[data-testid="stAlert"],
+        div[data-testid="stAppViewContainer"] div[data-testid="stAlert"] > div,
+        div[data-testid="stAppViewContainer"] div[data-testid="stAlert"] > div > div {
+            background-color: #142438 !important;
+            color: #f1f5f9 !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stAlert"] {
+            border: 1px solid rgba(89, 123, 153, .52) !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stAlert"] [data-testid="stMarkdownContainer"],
+        div[data-testid="stAppViewContainer"] div[data-testid="stAlert"] [data-testid="stMarkdownContainer"] * {
+            color: #f1f5f9 !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stCaptionContainer"],
+        div[data-testid="stAppViewContainer"] div[data-testid="stCaptionContainer"] p,
+        div[data-testid="stAppViewContainer"] div[data-testid="stCaptionContainer"] p * {
+            color: #d3deeb !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary *,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details[open] > summary,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details[open] > summary * {
+            color: #e5edf6 !important;
+            background-color: #111d2e !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary:hover,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary:hover *,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details[open] > summary:hover,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details[open] > summary:hover * {
+            color: #f8fafc !important;
+            background-color: #1b2b40 !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary:focus,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary:focus *,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details[open] > summary:focus,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details[open] > summary:focus * {
+            color: #f8fafc !important;
+            background-color: #1b2b40 !important;
+        }
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary:focus-visible,
+        div[data-testid="stAppViewContainer"] div[data-testid="stExpander"] details > summary:focus-visible * {
+            outline: 2px solid #22d3ee !important;
+            outline-offset: 2px;
+            box-shadow: none !important;
+        }
+        .cg-table-wrap {
+            display: block;
+            width: 100%;
+            max-width: 100%;
+            overflow-x: scroll !important;
+            overflow-y: hidden;
+            scrollbar-gutter: stable;
+            scrollbar-color: #5b748f #0b1422;
+            scrollbar-width: auto;
+        }
+        .cg-table-wrap::-webkit-scrollbar { height: 12px; }
+        .cg-table-wrap::-webkit-scrollbar-thumb {
+            background: #68829d;
+            border: 2px solid #0b1422;
+            border-radius: 8px;
+        }
+        .cg-table-wrap::-webkit-scrollbar-thumb:hover { background: #22d3ee; }
+        .cg-table { min-width: 700px; }
+        .cg-table th, .cg-table td { padding: .5rem .55rem; }
         [data-testid="stDataFrame"] {
             border: 1px solid rgba(76, 98, 127, .38);
             border-radius: 12px;
