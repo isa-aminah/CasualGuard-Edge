@@ -4,7 +4,12 @@ from html import escape
 
 import streamlit as st
 
-from active_video import get_active_video, set_active_video, set_active_event
+from active_video import (
+    get_active_event,
+    get_active_video,
+    select_event_for_video,
+    set_active_video,
+)
 from app.components import (
     episode_assessment_explorer,
     event_selector,
@@ -13,7 +18,13 @@ from app.components import (
     metric_table,
 )
 from app.video_processing import MODEL_WEIGHTS, analyze_video
+from app.performance import file_size_bytes, measure_call, measure_page
 from app.analysis_sessions import AnalysisSessionHeartbeat
+from app.request_cache import (
+    begin_page_request,
+    get_video_for_request,
+    list_videos_for_request,
+)
 from app.video_views import render_video_pair
 from navigation import page_header
 from video_library import (
@@ -21,9 +32,7 @@ from video_library import (
     VideoLibraryError,
     analysis_is_current,
     delete_video,
-    get_video,
     get_mqtt_delivery,
-    list_videos,
     claim_mqtt_delivery,
     record_live_observation,
     record_mqtt_delivery,
@@ -35,7 +44,9 @@ from video_library import (
     videos_directory,
 )
 
+@measure_page("page.video_analysis")
 def render() -> None:
+    begin_page_request()
     page_header("Video Analysis", "Save clips for later, then detect pedestrians and track vehicles with YOLO + ByteTrack")
 
     with st.container(border=True):
@@ -71,7 +82,7 @@ def render() -> None:
                 except OSError as exc:
                     st.error(f"Could not save the video to server storage: {exc}")
 
-        saved_videos = list_videos()
+        saved_videos = list_videos_for_request()
         st.caption(f"{len(saved_videos)} video(s) saved in the server library.")
         if saved_videos:
             active_video_id = get_active_video()
@@ -95,23 +106,29 @@ def render() -> None:
                 help="Loading a saved clip makes it active across the dashboard, causal analysis, and other pages.",
             )
 
-            with st.expander("Saved video library"):
-                rows = [
-                    [
-                        escape(video["original_name"]),
-                        escape(video["uploaded_at"][:19].replace("T", " ") + " UTC"),
-                        f"{video['size_bytes'] / (1024 * 1024):.1f} MB",
-                        "Analyzed" if video["processed_filename"] else "Not analyzed",
+            with st.expander(
+                "Saved video library",
+                expanded=False,
+                key="saved_video_library_expander",
+                on_change="rerun",
+            ) as library_section:
+                if library_section.open:
+                    rows = [
+                        [
+                            escape(video["original_name"]),
+                            escape(video["uploaded_at"][:19].replace("T", " ") + " UTC"),
+                            f"{video['size_bytes'] / (1024 * 1024):.1f} MB",
+                            "Analyzed" if video["processed_filename"] else "Not analyzed",
+                        ]
+                        for video in saved_videos
                     ]
-                    for video in saved_videos
-                ]
-                st.markdown(
-                    html_table(["Video", "Saved", "Size", "Analysis"], rows),
-                    unsafe_allow_html=True,
-                )
+                    st.markdown(
+                        html_table(["Video", "Saved", "Size", "Analysis"], rows),
+                        unsafe_allow_html=True,
+                    )
 
         selected_video_id = get_active_video()
-        selected_video = get_video(selected_video_id) if selected_video_id else None
+        selected_video = get_video_for_request(selected_video_id)
         if selected_video is None:
             st.info("Upload and save a clip here. Saved videos can then be selected from the shared sidebar menu.")
         else:
@@ -152,7 +169,7 @@ def render() -> None:
                     except OSError as exc:
                         st.error(f"Could not delete the saved video files: {exc}")
 
-    event_id, event = event_selector()
+    event_id, event = event_selector("video_analysis")
     video_col, details_col = st.columns([2.15, .95], gap="large")
     with video_col:
         with st.container(border=True):
@@ -270,6 +287,7 @@ def render() -> None:
 
 
                     try:
+                        print("[DIAG] Analysis started", flush=True)
                         result = analyze_video(
                             source_path(selected_video),
                             selected_video_id,
@@ -278,8 +296,27 @@ def render() -> None:
                             analysis_session_id=analysis_session_id,
                             session_progress_callback=session_heartbeat.submit,
                         )
+                        print("[DIAG] analyze_video returned", flush=True)
                         session_heartbeat.stop()
+                        print("[DIAG] Heartbeat stopped", flush=True)
+                        from time import perf_counter
+
+                        trajectory_count = sum(
+                            len(event.get("pedestrian_path") or [])
+                            + len(event.get("vehicle_path") or [])
+                            for event in (result.get("events") or [])
+                        )
+                        print(
+                            f"[DIAG] Saving analysis: {trajectory_count} trajectory rows",
+                            flush=True,
+                        )
+                        save_started = perf_counter()
                         record_analysis(selected_video_id, result)
+                        print(
+                            f"[DIAG] Analysis saved successfully in "
+                            f"{perf_counter() - save_started:.2f} seconds",
+                            flush=True,
+                        )
                         st.success("Detection and tracking finished. The annotated video is saved in your library.")
                         st.rerun()
                     except (ImportError, ModuleNotFoundError) as exc:
@@ -297,6 +334,7 @@ def render() -> None:
                         interrupt_video_analysis_session(
                             analysis_session_id, type(exc).__name__
                         )
+                        print("[DIAG] Failure type:", type(exc).__name__, flush=True)
                         st.error(f"Video analysis failed: {exc}")
                         st.caption("Check that the source clip is readable, the model weights are available, and the server can write to its data directory.")
             else:
@@ -317,13 +355,17 @@ def render() -> None:
                     snapshot_path = videos_directory() / snapshot_filename
 
                     if snapshot_path.is_file():
-                        st.image(
-                            str(snapshot_path),
-                            caption=(
-                                f"Closest-approach snapshot · "
-                                f"{event.get('time', 'N/A')} seconds"
+                        measure_call(
+                            "media.event_snapshot",
+                            lambda: st.image(
+                                str(snapshot_path),
+                                caption=(
+                                    f"Closest-approach snapshot · "
+                                    f"{event.get('time', 'N/A')} seconds"
+                                ),
+                                use_container_width=True,
                             ),
-                            use_container_width=True,
+                            payload_size_bytes=file_size_bytes(snapshot_path),
                         )
                     else:
                         st.warning("Event snapshot file was not found.")
@@ -375,6 +417,13 @@ def render() -> None:
         "Browse every detected pedestrian–vehicle interaction "
         "and select an event for detailed analysis."
     )
+
+    explorer_page_key = f"interaction_explorer_page_{selected_video_id or 'none'}"
+    explorer_filter_key = f"interaction_explorer_filters_{selected_video_id or 'none'}"
+    previous_video_id = st.session_state.get("interaction_explorer_video_id")
+    if previous_video_id != selected_video_id:
+        st.session_state[explorer_page_key] = 1
+        st.session_state["interaction_explorer_video_id"] = selected_video_id
 
     if selected_video and analysis_is_current(selected_video, MODEL_WEIGHTS):
         saved_events = selected_video.get("analysis", {}).get("events", [])
@@ -438,6 +487,11 @@ def render() -> None:
                     reverse=True,
                 )
 
+            filter_signature = (risk_filter, event_search, sort_order)
+            if st.session_state.get(explorer_filter_key) != filter_signature:
+                st.session_state[explorer_filter_key] = filter_signature
+                st.session_state[explorer_page_key] = 1
+
             high_count = sum(
                 str(e.get("risk_level", "")).lower() == "high"
                 for e in saved_events
@@ -452,14 +506,32 @@ def render() -> None:
             metric_cols[1].metric("High risk", high_count)
             metric_cols[2].metric("Medium risk", medium_count)
 
+            total_pages = max(1, (len(filtered_events) + 9) // 10)
+            current_page = st.session_state.get(explorer_page_key, 1)
+            current_page = min(max(current_page, 1), total_pages)
+            st.session_state[explorer_page_key] = current_page
+            current_page = st.selectbox(
+                "Event page",
+                options=list(range(1, total_pages + 1)),
+                format_func=lambda page: f"Page {page} of {total_pages}",
+                key=explorer_page_key,
+            )
+            page_start = (current_page - 1) * 10
+            page_events = filtered_events[page_start:page_start + 10]
+            shown_range = (
+                f"showing {page_start + 1}–{page_start + len(page_events)}"
+                if page_events
+                else "showing no events"
+            )
             st.caption(
-                f"Showing {len(filtered_events)} of {len(saved_events)} events"
+                f"Page {current_page} of {total_pages} · "
+                f"{len(filtered_events)} matching events · {shown_range}"
             )
 
             if not filtered_events:
                 st.info("No events match the selected filters.")
             else:
-                for saved_event in filtered_events:
+                for saved_event in page_events:
                     event_key = saved_event["event_id"]
                     snapshot_filename = saved_event.get("snapshot_filename")
                     snapshot_path = (
@@ -475,9 +547,13 @@ def render() -> None:
 
                         with image_col:
                             if snapshot_path and snapshot_path.is_file():
-                                st.image(
-                                    str(snapshot_path),
-                                    use_container_width=True,
+                                measure_call(
+                                    "media.event_thumbnail",
+                                    lambda: st.image(
+                                        str(snapshot_path),
+                                        use_container_width=True,
+                                    ),
+                                    payload_size_bytes=file_size_bytes(snapshot_path),
                                 )
                             else:
                                 st.caption("Snapshot unavailable")
@@ -487,6 +563,12 @@ def render() -> None:
                                 saved_event.get("risk_level", "Unknown")
                             ).upper()
 
+                            if event_key == get_active_event():
+                                st.markdown(
+                                    "<span style='color:#2dd4bf;font-weight:700'>"
+                                    "SELECTED EVENT</span>",
+                                    unsafe_allow_html=True,
+                                )
                             st.markdown(f"**{event_key} · {level}**")
                             st.write(
                                 saved_event.get("interaction", "Unknown interaction")
@@ -505,8 +587,13 @@ def render() -> None:
                                 "Inspect event",
                                 key=f"inspect_{selected_video_id}_{event_key}",
                                 use_container_width=True,
-                                on_click=set_active_event,
-                                args=(event_key,),
+                                on_click=select_event_for_video,
+                                args=(
+                                    event_key,
+                                    selected_video_id,
+                                    saved_event.get("interaction_id"),
+                                    "video_analysis",
+                                ),
                             )
 
         else:

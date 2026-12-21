@@ -2,22 +2,37 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
+import hmac
 import json
+import logging
 import math
 import os
 import re
+import secrets
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import RLock
 from typing import BinaryIO, Iterator
 
 import psycopg
 from psycopg import sql
+from psycopg_pool import (
+    ConnectionPool,
+    PoolClosed,
+    PoolTimeout,
+    TooManyRequests,
+)
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from app.performance import enabled as performance_enabled
+from app.performance import record_measurement, record_payload_size
 from app.interaction_identity import (
     episode_identity as make_episode_identity,
     interaction_id as make_interaction_id,
@@ -39,6 +54,14 @@ DEFAULT_ALERT_SETTINGS = {
 }
 ALERT_STATUSES = {"New", "Acknowledged", "Resolved"}
 MIGRATIONS_DIRECTORY = Path(__file__).resolve().parent / "migrations"
+_CONFIGURATION_FINGERPRINT_KEY = secrets.token_bytes(32)
+_POOL_MIN_SIZE = 1
+_POOL_MAX_SIZE = 4
+_POOL_ACQUIRE_TIMEOUT_SECONDS = 5.0
+_POOL_CONNECT_TIMEOUT_SECONDS = 5
+_POOL_CLOSE_TIMEOUT_SECONDS = 5.0
+_POOL_MAX_WAITING = 8
+_LOGGER = logging.getLogger(__name__)
 
 
 class VideoLibraryError(ValueError):
@@ -118,29 +141,294 @@ def _postgres_settings() -> dict:
     return settings
 
 
+def database_configuration_fingerprint() -> str:
+    """Return an opaque process-local key for the effective database settings."""
+    return _configuration_fingerprint(_postgres_settings())
+
+
+def _configuration_fingerprint(settings: dict) -> str:
+    canonical = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(
+        _CONFIGURATION_FINGERPRINT_KEY,
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _query_kind(query: object) -> str:
+    if not isinstance(query, str):
+        return "COMPOSED"
+    match = re.match(r"\s*([A-Za-z]+)", query)
+    return match.group(1).upper() if match else "UNKNOWN"
+
+
+def _measure_query_call(name: str, query: object, call):
+    if not performance_enabled():
+        return call()
+    started = time.perf_counter()
+    try:
+        return call()
+    finally:
+        record_measurement(
+            f"{name}.{_query_kind(query).lower()}",
+            (time.perf_counter() - started) * 1000,
+        )
+
+
+class _TimedCursor(psycopg.Cursor):
+    def execute(self, query, params=None, *, prepare=None, binary=False):
+        return _measure_query_call(
+            "db.query",
+            query,
+            lambda: super(_TimedCursor, self).execute(
+                query,
+                params,
+                prepare=prepare,
+                binary=binary,
+            ),
+        )
+
+    def executemany(self, query, params_seq, *, returning=False):
+        return _measure_query_call(
+            "db.batch",
+            query,
+            lambda: super(_TimedCursor, self).executemany(
+                query,
+                params_seq,
+                returning=returning,
+            ),
+        )
+
+
+class _TimedConnection(psycopg.Connection):
+    @classmethod
+    def connect(
+        cls,
+        conninfo: str = "",
+        *,
+        autocommit: bool = False,
+        prepare_threshold: int | None = None,
+        context=None,
+        row_factory=None,
+        cursor_factory=None,
+        **kwargs,
+    ):
+        started = time.perf_counter() if performance_enabled() else None
+        try:
+            return super().connect(
+                conninfo,
+                autocommit=autocommit,
+                prepare_threshold=prepare_threshold,
+                context=context,
+                row_factory=row_factory,
+                cursor_factory=cursor_factory,
+                **kwargs,
+            )
+        finally:
+            if started is not None:
+                record_measurement(
+                    "db.physical_connect",
+                    (time.perf_counter() - started) * 1000,
+                )
+
+
+@dataclass
+class _PoolEntry:
+    fingerprint: str
+    pool: ConnectionPool
+    leases: int = 0
+    retired: bool = False
+
+
+class _PoolManager:
+    def __init__(self, process_id: int):
+        self.process_id = process_id
+        self._lock = RLock()
+        self._entries: dict[str, _PoolEntry] = {}
+
+    def acquire(self, fingerprint: str, settings: dict) -> _PoolEntry:
+        with self._lock:
+            entry = self._entries.get(fingerprint)
+            if entry is None:
+                entry = _PoolEntry(fingerprint, self._create_pool(settings))
+                self._entries[fingerprint] = entry
+
+            entry.retired = False
+            entry.leases += 1
+            for other_fingerprint, other in tuple(self._entries.items()):
+                if other_fingerprint == fingerprint:
+                    continue
+                other.retired = True
+                if other.leases == 0:
+                    self._retire(other_fingerprint, other)
+            return entry
+
+    def release(self, entry: _PoolEntry) -> None:
+        with self._lock:
+            entry.leases -= 1
+            if entry.leases < 0:
+                raise RuntimeError("PostgreSQL pool lease count became negative.")
+            if entry.retired and entry.leases == 0:
+                self._retire(entry.fingerprint, entry)
+
+    def close_all(self) -> None:
+        with self._lock:
+            entries = tuple(self._entries.items())
+            self._entries.clear()
+            for _, entry in entries:
+                entry.retired = True
+                self._close_pool(entry.pool)
+
+    @staticmethod
+    def _create_pool(settings: dict) -> ConnectionPool:
+        conninfo = settings.get("conninfo", "")
+        connection_kwargs = {
+            key: value for key, value in settings.items() if key != "conninfo"
+        }
+        connection_kwargs.update(
+            {
+                "connect_timeout": _POOL_CONNECT_TIMEOUT_SECONDS,
+                "prepare_threshold": None,
+                "row_factory": dict_row,
+                "cursor_factory": _TimedCursor,
+            }
+        )
+        pool = ConnectionPool(
+            conninfo=conninfo,
+            kwargs=connection_kwargs,
+            connection_class=_TimedConnection,
+            min_size=_POOL_MIN_SIZE,
+            max_size=_POOL_MAX_SIZE,
+            timeout=_POOL_ACQUIRE_TIMEOUT_SECONDS,
+            max_waiting=_POOL_MAX_WAITING,
+            reconnect_timeout=_POOL_CONNECT_TIMEOUT_SECONDS,
+            name="causalguard-postgres",
+            open=False,
+        )
+        started = time.perf_counter() if performance_enabled() else None
+        try:
+            pool.open(wait=True, timeout=_POOL_CONNECT_TIMEOUT_SECONDS)
+        except Exception:
+            _PoolManager._close_pool(pool)
+            raise
+        finally:
+            if started is not None:
+                record_measurement(
+                    "db.pool.open",
+                    (time.perf_counter() - started) * 1000,
+                )
+        return pool
+
+    def _retire(self, fingerprint: str, entry: _PoolEntry) -> None:
+        self._entries.pop(fingerprint, None)
+        self._close_pool(entry.pool)
+
+    @staticmethod
+    def _close_pool(pool: ConnectionPool) -> None:
+        try:
+            pool.close(timeout=_POOL_CLOSE_TIMEOUT_SECONDS)
+        except PoolTimeout:
+            _LOGGER.warning(
+                "PostgreSQL connection pool shutdown exceeded its timeout."
+            )
+
+
+_POOL_MANAGER = _PoolManager(os.getpid())
+
+
+def _reset_pool_manager_after_fork() -> None:
+    global _POOL_MANAGER
+    _POOL_MANAGER = _PoolManager(os.getpid())
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pool_manager_after_fork)
+
+
+def _pool_manager() -> _PoolManager:
+    global _POOL_MANAGER
+    process_id = os.getpid()
+    if _POOL_MANAGER.process_id != process_id:
+        _POOL_MANAGER = _PoolManager(process_id)
+    return _POOL_MANAGER
+
+
+def close_database_pool() -> None:
+    """Close process-local pools during orderly application shutdown."""
+    _pool_manager().close_all()
+
+
+atexit.register(close_database_pool)
+
+
 @contextmanager
 def _connect() -> Iterator[psycopg.Connection]:
-    """Open a PostgreSQL connection and commit/rollback as one unit of work."""
+    """Borrow one pooled connection and commit/rollback one unit of work."""
     settings = _postgres_settings()
+    fingerprint = _configuration_fingerprint(settings)
+    manager = _pool_manager()
     try:
-        connection = psycopg.connect(**settings, row_factory=dict_row)
-    except psycopg.Error as exc:
+        entry = manager.acquire(fingerprint, settings)
+    except (PoolTimeout, psycopg.Error) as exc:
         raise VideoLibraryError(
             "Could not connect to PostgreSQL. Check the configured PostgreSQL "
             "service, database name, host, port, and credentials. The application "
             "does not use a local database fallback."
         ) from exc
+
+    connection = None
+    acquire_started = time.perf_counter() if performance_enabled() else None
+    lease_started = None
     try:
-        with connection.transaction():
-            try:
-                yield connection
-            except psycopg.Error as exc:
-                raise VideoLibraryError(
-                    "PostgreSQL operation failed. Check database integrity and "
-                    "constraints; no SQLite fallback was attempted."
-                ) from exc
+        try:
+            connection = entry.pool.getconn(timeout=_POOL_ACQUIRE_TIMEOUT_SECONDS)
+        except (PoolTimeout, TooManyRequests) as exc:
+            raise VideoLibraryError(
+                "Timed out acquiring a PostgreSQL connection from the pool."
+            ) from exc
+        except PoolClosed as exc:
+            raise VideoLibraryError(
+                "The PostgreSQL connection pool is unavailable."
+            ) from exc
+        except psycopg.Error as exc:
+            raise VideoLibraryError(
+                "Could not connect to PostgreSQL. Check the configured PostgreSQL "
+                "service, database name, host, port, and credentials. The application "
+                "does not use a local database fallback."
+            ) from exc
+        finally:
+            if acquire_started is not None:
+                record_measurement(
+                    "db.pool.acquire",
+                    (time.perf_counter() - acquire_started) * 1000,
+                )
+
+        lease_started = time.perf_counter() if performance_enabled() else None
+        try:
+            with connection:
+                try:
+                    yield connection
+                except psycopg.Error as exc:
+                    raise VideoLibraryError(
+                        "PostgreSQL operation failed. Check database integrity and "
+                        "constraints; no SQLite fallback was attempted."
+                    ) from exc
+        except psycopg.Error as exc:
+            raise VideoLibraryError(
+                "PostgreSQL operation failed. Check database integrity and "
+                "constraints; no SQLite fallback was attempted."
+            ) from exc
     finally:
-        connection.close()
+        try:
+            if connection is not None:
+                entry.pool.putconn(connection)
+        finally:
+            if lease_started is not None:
+                record_measurement(
+                    "db.pool.connection_lifetime",
+                    (time.perf_counter() - lease_started) * 1000,
+                )
+            manager.release(entry)
 
 
 def _ensure_interaction_identity(
@@ -615,6 +903,16 @@ def get_video(video_id: str) -> dict | None:
 
     video = dict(row)
     analysis_data = video.pop("analysis_data", None)
+    if analysis_data is not None and performance_enabled():
+        payload_size = len(
+            json.dumps(
+                analysis_data,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=str,
+            ).encode("utf-8")
+        )
+        record_payload_size("db.video_analysis", payload_size)
     analysis_id = video.pop("analysis_id", None)
     analysis_version = video.pop("analysis_version", None)
     analysis_model_name = video.pop("analysis_model_name", None)
@@ -901,6 +1199,7 @@ def record_analysis(video_id: str, result: dict) -> None:
                 ),
             ).fetchone()["interaction_id"]
 
+            trajectory_rows = []
             for road_user, path_key in (
                 ("PEDESTRIAN", "pedestrian_path"),
                 ("VEHICLE", "vehicle_path"),
@@ -911,17 +1210,21 @@ def record_analysis(video_id: str, result: dict) -> None:
                         raise VideoLibraryError(
                             f"Invalid {road_user.lower()} trajectory point in event {event.get('event_id')}."
                         )
-                    connection.execute(
+                    trajectory_rows.append((
+                        interaction_id, road_user, point_index,
+                        float(point[0]), float(point[1]), float(point[2]),
+                    ))
+
+            if trajectory_rows:
+                with connection.cursor() as cursor:
+                    cursor.executemany(
                         """
                         INSERT INTO trajectory_data (
                             interaction_id, road_user_type, point_index,
                             timestamp_seconds, x_coordinate, y_coordinate
                         ) VALUES (%s, %s, %s, %s, %s, %s)
                         """,
-                        (
-                            interaction_id, road_user, point_index,
-                            float(point[0]), float(point[1]), float(point[2]),
-                        ),
+                        trajectory_rows,
                     )
 
         if analysis_session_id is not None:
@@ -1030,6 +1333,7 @@ def list_missing_causal_diagnostic_snapshots(
     model_version: str,
     *,
     limit: int = 100,
+    source_analysis_version: int | None = None,
 ) -> list[dict]:
     """List immutable snapshots with no job for the requested versions."""
     diagnostic_version = str(diagnostic_version).strip()
@@ -1049,6 +1353,10 @@ def list_missing_causal_diagnostic_snapshots(
                  ON session.session_id = snapshot.session_id
                WHERE episode.completion_state = 'COMPLETE'
                  AND session.status = 'COMPLETED'
+                 AND (
+                     %s::integer IS NULL
+                     OR snapshot.source_analysis_version = %s
+                 )
                  AND NOT EXISTS (
                      SELECT 1 FROM causal_diagnostic_jobs AS job
                      WHERE job.snapshot_id = snapshot.snapshot_id
@@ -1057,7 +1365,13 @@ def list_missing_causal_diagnostic_snapshots(
                  )
                ORDER BY snapshot.created_at, snapshot.snapshot_id
                LIMIT %s""",
-            (diagnostic_version, model_version, limit),
+            (
+                source_analysis_version,
+                source_analysis_version,
+                diagnostic_version,
+                model_version,
+                limit,
+            ),
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -1308,17 +1622,100 @@ def get_episode_final_assessment(
     return dict(row) if row is not None else None
 
 
-def get_causal_diagnostic_job_for_snapshot(snapshot_id: int) -> dict | None:
-    """Return the most recently scheduled version for one immutable snapshot."""
+def get_causal_diagnostic_job_for_snapshot(
+    snapshot_id: int,
+    *,
+    diagnostic_version: str | None = None,
+    model_version: str | None = None,
+) -> dict | None:
+    """Return the latest job matching the requested versions."""
     with _connect() as connection:
         row = connection.execute(
             """SELECT * FROM causal_diagnostic_jobs
                WHERE snapshot_id = %s
+                 AND (%s::text IS NULL OR diagnostic_version = %s)
+                 AND (%s::text IS NULL OR model_version = %s)
                ORDER BY created_at DESC, job_id DESC
                LIMIT 1""",
-            (int(snapshot_id),),
+            (
+                int(snapshot_id),
+                diagnostic_version,
+                diagnostic_version,
+                model_version,
+                model_version,
+            ),
         ).fetchone()
     return dict(row) if row is not None else None
+
+
+def get_episode_diagnostic_bundle(
+    snapshot_id: int,
+    *,
+    diagnostic_version: str,
+    model_version: str,
+    scenario_version: str | None = None,
+    scenario_names: tuple[str, ...] = (),
+) -> dict:
+    """Fetch current diagnostic evidence using one connection and exact versions."""
+    bundle = {"job": None, "result": None, "scenarios": []}
+    with _connect() as connection:
+        job_row = connection.execute(
+            """SELECT job_id, snapshot_id, diagnostic_version, model_version,
+                      status, error_message
+               FROM causal_diagnostic_jobs
+               WHERE snapshot_id = %s
+                 AND diagnostic_version = %s
+                 AND model_version = %s
+               ORDER BY created_at DESC, job_id DESC
+               LIMIT 1""",
+            (int(snapshot_id), diagnostic_version, model_version),
+        ).fetchone()
+        if job_row is None:
+            return bundle
+
+        job = dict(job_row)
+        bundle["job"] = job
+        if job["status"] != "COMPLETE" or job.get("job_id") is None:
+            return bundle
+
+        result_row = connection.execute(
+            """SELECT model_version, result_data
+               FROM causal_diagnostic_results
+               WHERE job_id = %s
+                 AND diagnostic_version = %s
+                 AND model_version = %s""",
+            (int(job["job_id"]), diagnostic_version, model_version),
+        ).fetchone()
+        if result_row is None:
+            return bundle
+
+        result = dict(result_row)
+        bundle["result"] = result
+        if (
+            scenario_version is not None
+            and result.get("model_version") == model_version
+            and scenario_names
+        ):
+            scenario_rows = connection.execute(
+                """SELECT scenario_name, scenario_version, diagnostic_version,
+                          model_version, scenario_data, result_data
+                   FROM counterfactual_scenario_results
+                   WHERE job_id = %s
+                     AND scenario_version = %s
+                     AND diagnostic_version = %s
+                     AND model_version = %s
+                     AND scenario_name = ANY(%s)
+                   ORDER BY scenario_name""",
+                (
+                    int(job["job_id"]),
+                    scenario_version,
+                    diagnostic_version,
+                    model_version,
+                    list(scenario_names),
+                ),
+            ).fetchall()
+            bundle["scenarios"] = [dict(row) for row in scenario_rows]
+    return bundle
 
 
 def get_causal_diagnostic_queue_summary() -> dict[str, int]:
@@ -1435,7 +1832,14 @@ def recover_expired_causal_diagnostic_jobs() -> dict[str, int]:
     return {"queued": len(queued), "failed": len(failed)}
 
 
-def claim_causal_diagnostic_job(worker_id: str, *, lease_seconds: float = 60.0) -> dict | None:
+def claim_causal_diagnostic_job(
+    worker_id: str,
+    *,
+    lease_seconds: float = 60.0,
+    diagnostic_version: str | None = None,
+    model_version: str | None = None,
+    source_analysis_version: int | None = None,
+) -> dict | None:
     """Atomically claim one available job using SKIP LOCKED and a fencing token."""
     worker_id = str(worker_id).strip()
     if not worker_id:
@@ -1457,6 +1861,18 @@ def claim_causal_diagnostic_job(worker_id: str, *, lease_seconds: float = 60.0) 
                    SELECT job_id FROM causal_diagnostic_jobs
                    WHERE status = 'QUEUED' AND available_at <= now()
                      AND attempts < max_attempts
+                     AND (%s::text IS NULL OR diagnostic_version = %s)
+                     AND (%s::text IS NULL OR model_version = %s)
+                     AND (
+                         %s::integer IS NULL
+                         OR EXISTS (
+                             SELECT 1
+                             FROM episode_trajectory_snapshots AS snapshot
+                             WHERE snapshot.snapshot_id =
+                                 causal_diagnostic_jobs.snapshot_id
+                               AND snapshot.source_analysis_version = %s
+                         )
+                     )
                    ORDER BY available_at, created_at, job_id
                    FOR UPDATE SKIP LOCKED LIMIT 1
                )
@@ -1469,7 +1885,16 @@ def claim_causal_diagnostic_job(worker_id: str, *, lease_seconds: float = 60.0) 
                    error_message = NULL, updated_at = now()
                FROM candidate WHERE job.job_id = candidate.job_id
                RETURNING job.*""",
-            (worker_id, float(lease_seconds)),
+            (
+                diagnostic_version,
+                diagnostic_version,
+                model_version,
+                model_version,
+                source_analysis_version,
+                source_analysis_version,
+                worker_id,
+                float(lease_seconds),
+            ),
         ).fetchone()
     return dict(row) if row is not None else None
 
@@ -1527,13 +1952,56 @@ def complete_causal_diagnostic_job(
     with _connect() as connection:
         job = _validate_causal_job_lease(connection, job_id, worker_id, fencing_token)
         causal = connection.execute(
-            """SELECT causal_result_id FROM causal_diagnostic_results
-               WHERE job_id = %s AND input_fingerprint = %s
-                 AND diagnostic_version = %s AND model_version = %s""",
+            """SELECT causal_result_id, result_data FROM causal_diagnostic_results
+                WHERE job_id = %s AND input_fingerprint = %s
+                AND diagnostic_version = %s AND model_version = %s""",
             (int(job_id), job["input_fingerprint"], job["diagnostic_version"], job["model_version"]),
         ).fetchone()
         if causal is None:
             raise VideoLibraryError("A causal diagnostic result must be persisted before completion.")
+        if job["diagnostic_version"] == "episode-diagnostics-v2":
+            calculation_status = causal["result_data"].get(
+                "calculation_status"
+            )
+
+            if calculation_status == "INSUFFICIENT_DATA":
+                expected_scenarios = set()
+            elif calculation_status in {"COMPLETE", "CPA_UNAVAILABLE"}:
+                expected_scenarios = {
+                    ("reduced_vehicle_speed", "episode-counterfactual-v2"),
+                    ("earlier_braking", "episode-counterfactual-v2"),
+                    ("alternative_pedestrian_crossing_time", "episode-counterfactual-v2"),
+                }
+            else:
+                raise VideoLibraryError(
+                    "Unsupported diagnostic calculation status."
+                )
+
+            if (
+                len(required_scenarios) != len(expected_scenarios)
+                or set(required_scenarios) != expected_scenarios
+            ):
+                raise VideoLibraryError(
+                    "Required counterfactual scenarios do not match the v2 contract."
+                )
+
+            persisted_rows = connection.execute(
+                """SELECT scenario_name, scenario_version
+                   FROM counterfactual_scenario_results
+                   WHERE job_id = %s""",
+                (int(job_id),),
+            ).fetchall()
+
+            persisted_scenarios = {
+                (row["scenario_name"], row["scenario_version"])
+                for row in persisted_rows
+            }
+
+            if persisted_scenarios != expected_scenarios:
+                raise VideoLibraryError(
+                    "Persisted counterfactual scenarios do not match the v2 contract."
+                )
+
         for scenario_name, scenario_version in required_scenarios:
             scenario = connection.execute(
                 """SELECT scenario_result_id FROM counterfactual_scenario_results
@@ -1665,7 +2133,9 @@ def record_causal_diagnostic_result(
         if row is None:
             row = connection.execute(
                 """SELECT causal_result_id, input_fingerprint, diagnostic_version,
-                          model_version FROM causal_diagnostic_results WHERE job_id = %s""",
+                          model_version, causal_graph, input_variables,
+                          causal_effects, result_data
+                   FROM causal_diagnostic_results WHERE job_id = %s""",
                 (int(job_id),),
             ).fetchone()
             if (
@@ -1675,6 +2145,16 @@ def record_causal_diagnostic_result(
                 or row["model_version"] != job["model_version"]
             ):
                 raise VideoLibraryError("An existing causal result does not match this job input and version.")
+            if job["diagnostic_version"] == "episode-diagnostics-v2":
+                if (
+                    row["causal_graph"] != causal_graph
+                    or row["input_variables"] != input_variables
+                    or row["causal_effects"] != causal_effects
+                    or row["result_data"] != result_data
+                ):
+                    raise VideoLibraryError(
+                        "Existing causal result differs from recalculated output."
+                    )
     return int(row["causal_result_id"])
 
 
@@ -1725,7 +2205,8 @@ def record_counterfactual_scenario_result(
         if row is None:
             row = connection.execute(
                 """SELECT scenario_result_id, input_fingerprint,
-                          diagnostic_version, model_version
+                          diagnostic_version, model_version,
+                          scenario_data, result_data
                    FROM counterfactual_scenario_results
                    WHERE job_id = %s AND scenario_name = %s AND scenario_version = %s""",
                 (int(job_id), scenario_name, scenario_version),
@@ -1737,6 +2218,14 @@ def record_counterfactual_scenario_result(
                 or row["model_version"] != job["model_version"]
             ):
                 raise VideoLibraryError("An existing scenario result does not match this job input and version.")
+            if job["diagnostic_version"] == "episode-diagnostics-v2":
+                if (
+                    row["scenario_data"] != scenario_data
+                    or row["result_data"] != result_data
+                ):
+                    raise VideoLibraryError(
+                        "Existing scenario result differs from recalculated output."
+                    )
     return int(row["scenario_result_id"])
 
 

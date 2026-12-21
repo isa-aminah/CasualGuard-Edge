@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import threading
 import unittest
+from unittest.mock import patch
+import psycopg
 
 from app.causal_worker import CausalDiagnosticWorker, WorkerConfig
 from app.episode_inputs import _canonical_fingerprint
@@ -20,7 +22,7 @@ def _snapshot():
         "video_id": video_id,
         "interaction_id": pair_id,
         "episode_id": episode_id,
-        "source_analysis_version": 1,
+        "source_analysis_version": 7,
         "source_model": "test-model",
         "context_start_frame": 0,
         "context_start_time_seconds": 0.0,
@@ -94,6 +96,7 @@ class FakeRepository:
 
     def claim_causal_diagnostic_job(self, *_args, **_kwargs):
         self.claim_calls += 1
+        self.claim_kwargs = _kwargs
         return None
 
 
@@ -107,12 +110,19 @@ def _diagnostic(_snapshot):
         "derived_factors": {},
         "contributing_factors": [],
         "calculation_status": "COMPLETE",
-        "counterfactual_scenarios": [{
-            "scenario_name": "test-scenario",
-            "scenario_version": "scenario-v1",
-            "scenario_data": {"assumption": "test"},
-            "result_data": {"risk_score_difference": 0.0},
-        }],
+        "counterfactual_scenarios": [
+            {
+                "scenario_name": name,
+                "scenario_version": causal_diagnostics.SCENARIO_VERSION,
+                "scenario_data": {"assumption": "test"},
+                "result_data": {"risk_score_difference": 0.0},
+            }
+            for name in (
+                "reduced_vehicle_speed",
+                "earlier_braking",
+                "alternative_pedestrian_crossing_time",
+            )
+        ],
     }
 
 
@@ -143,7 +153,7 @@ class CausalWorkerTests(unittest.TestCase):
         self.assertEqual(len(self.repo.scenarios), 0)
         retry = {**self.job, "fencing_token": 2, "attempts": 2}
         self.assertTrue(self.worker.process_job(retry))
-        self.assertEqual(len(self.repo.scenarios), 1)
+        self.assertEqual(len(self.repo.scenarios), 3)
         self.assertTrue(self.repo.completed)
         self.assertEqual(len(self.repo.failures), 1)
 
@@ -168,7 +178,182 @@ class CausalWorkerTests(unittest.TestCase):
                 imports.append(node.module or "")
         self.assertFalse(any(name.startswith("streamlit") for name in imports))
         self.assertFalse(any("mqtt" in name.lower() or "live_alerts" in name for name in imports))
+    def test_worker_claim_uses_configured_versions(self):
+        self.assertFalse(self.worker.run_once())
+        self.assertEqual(self.repo.claim_calls, 1)
+        self.assertEqual(
+            self.repo.claim_kwargs["diagnostic_version"],
+            self.config.diagnostic_version,
+        )
+        self.assertEqual(
+            self.repo.claim_kwargs["model_version"],
+            self.config.model_version,
+        )
+    def test_invalid_scenario_outputs_are_rejected(self):
+        for case in ("missing", "duplicate", "wrong_version"):
+            with self.subTest(case=case):
+                diagnostic = _diagnostic(self.repo.snapshot)
+                scenarios = diagnostic["counterfactual_scenarios"]
 
+                if case == "missing":
+                    scenarios.pop()
+                elif case == "duplicate":
+                    scenarios[2] = dict(scenarios[0])
+                elif case == "wrong_version":
+                    scenarios[0]["scenario_version"] = "invalid-version"
+
+                repo = FakeRepository()
+                worker = CausalDiagnosticWorker(
+                    self.config,
+                    repository_module=repo,
+                    diagnostic_function=lambda _: diagnostic,
+                )
+
+                self.assertFalse(worker.process_job(self.job))
+                self.assertIsNone(repo.causal)
+                self.assertEqual(len(repo.scenarios), 0)
+                self.assertFalse(repo.completed)
+                self.assertEqual(len(repo.failures), 1)
+
+
+    def test_worker_recovers_from_database_failure(self):
+        error = psycopg.OperationalError("Connection unavailable")
+
+        def recovered():
+            self.worker.stop_event.set()
+            return False
+
+        with patch.object(
+            self.worker,
+            "run_once",
+            side_effect=[error, False],
+        ) as run_once:
+
+            def wait(_seconds):
+                if run_once.call_count >= 2:
+                    recovered()
+                return False
+
+            with patch.object(
+                self.worker.stop_event,
+                "wait",
+                side_effect=wait,
+            ):
+                self.worker.run_forever()
+
+        self.assertEqual(run_once.call_count, 2)
+
+    def test_worker_recovers_from_wrapped_database_failure(self):
+        from video_library import VideoLibraryError
+
+        error = VideoLibraryError("Database unavailable")
+        error.__cause__ = psycopg.OperationalError(
+            "Connection unavailable"
+        )
+
+        with patch.object(
+            self.worker,
+            "run_once",
+            side_effect=[error, False],
+        ) as run_once:
+
+            def wait(_seconds):
+                if run_once.call_count >= 2:
+                    self.worker.stop_event.set()
+                return False
+
+            with patch.object(
+                self.worker.stop_event,
+                "wait",
+                side_effect=wait,
+            ):
+                self.worker.run_forever()
+
+        self.assertEqual(run_once.call_count, 2)
+
+    def test_unexpected_polling_error_is_not_hidden(self):
+        with patch.object(
+            self.worker,
+            "run_once",
+            side_effect=RuntimeError("Unexpected error"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "Unexpected error"
+            ):
+                self.worker.run_forever()
+
+    def test_incompatible_job_version_is_rejected(self):
+        for field in ("diagnostic_version", "model_version"):
+            with self.subTest(field=field):
+                job = {**self.job, field: "incompatible"}
+                self.assertFalse(self.worker.process_job(job))
+                self.assertIsNone(self.repo.causal)
+                self.assertFalse(self.repo.completed)
+
+    def test_incompatible_source_version_is_rejected(self):
+        self.repo.snapshot["source_analysis_version"] = 6
+
+        self.assertFalse(self.worker.process_job(self.job))
+        self.assertIsNone(self.repo.causal)
+        self.assertIn(
+            "source analysis version",
+            self.repo.failures[-1],
+        )
+
+    def test_nonfinite_retry_delays_are_rejected(self):
+        for delay in (float("nan"), float("inf"), -1.0):
+            with self.subTest(delay=delay):
+                with self.assertRaises(ValueError):
+                    WorkerConfig(
+                        worker_id="test",
+                        retry_backoff_seconds=delay,
+                    )
+
+    def test_worker_claim_filters_source_version(self):
+        self.assertFalse(self.worker.run_once())
+        self.assertEqual(
+            self.repo.claim_kwargs["source_analysis_version"],
+            7,
+        )
+
+    def test_worker_discovery_filters_source_version(self):
+        with patch.object(
+            self.repo,
+            "list_missing_causal_diagnostic_snapshots",
+            return_value=[],
+        ) as discover:
+            self.worker.discover_and_schedule()
+
+        self.assertEqual(
+            discover.call_args.kwargs["source_analysis_version"],
+            7,
+        )
+
+    def test_shutdown_prevents_database_recovery(self):
+        self.worker.stop_event.set()
+
+        with patch.object(
+            self.repo,
+            "recover_expired_causal_diagnostic_jobs",
+        ) as recover:
+            self.assertFalse(self.worker.run_once())
+            recover.assert_not_called()
+
+    def test_insufficient_data_completes_without_scenarios(self):
+        diagnostic = _diagnostic(self.repo.snapshot)
+        diagnostic["calculation_status"] = "INSUFFICIENT_DATA"
+        diagnostic["counterfactual_scenarios"] = []
+
+        worker = CausalDiagnosticWorker(
+            self.config,
+            repository_module=self.repo,
+            diagnostic_function=lambda _: diagnostic,
+        )
+
+        self.assertTrue(worker.process_job(self.job))
+        self.assertIsNotNone(self.repo.causal)
+        self.assertEqual(len(self.repo.scenarios), 0)
+        self.assertTrue(self.repo.completed)
 
 if __name__ == "__main__":
     unittest.main()

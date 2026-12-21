@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from typing import Any
+from app.track_roles import TrackRoleResolver
 
 from app.interaction_identity import (
     episode_identity as make_episode_identity,
@@ -32,6 +33,77 @@ def _canonical_fingerprint(payload: dict[str, Any]) -> str:
     ).encode("utf-8")
     return hashlib.sha256(serialized).hexdigest()
 
+def _role_assignments(tracked_objects: dict[int, dict]) -> dict[int, dict]:
+    resolver = TrackRoleResolver()
+    rows = []
+
+    for raw_track_id, data in tracked_objects.items():
+        for index, observation in enumerate(data.get("observations", [])):
+            if "class_id" not in observation:
+                continue
+
+            row = dict(observation)
+            row.setdefault("frame", index)
+            row["track_id"] = int(raw_track_id)
+            rows.append(row)
+
+    resolver.replay(rows)
+    result = {}
+
+    for raw_track_id, data in tracked_objects.items():
+        track_id = int(raw_track_id)
+        metadata = data.get("role_resolution") or {}
+        classifier_role = metadata.get("classifier_role")
+
+        if classifier_role:
+            result[track_id] = resolver.resolve_classifier(
+                track_id,
+                classifier_role,
+                source="final_track_classifier",
+            ).as_dict()
+        else:
+            result[track_id] = resolver.assignment(track_id).as_dict()
+
+    return result
+
+def _normalize_observations(
+    observations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove identical duplicates and reject ambiguous observations."""
+    by_frame = {}
+    by_time = {}
+
+    for point in observations:
+        frame = point["frame"]
+        timestamp = point["time_seconds"]
+
+        if frame in by_frame:
+            if by_frame[frame] != point:
+                raise ValueError(
+                    "Conflicting observations for the same frame."
+                )
+            continue
+
+        if timestamp in by_time:
+            raise ValueError(
+                "Multiple frames share the same observation timestamp."
+            )
+
+        by_frame[frame] = point
+        by_time[timestamp] = point
+
+    ordered = sorted(
+        by_frame.values(),
+        key=lambda point: point["frame"],
+    )
+
+    for before, after in zip(ordered, ordered[1:]):
+        if after["time_seconds"] <= before["time_seconds"]:
+            raise ValueError(
+                "Observation timestamps must increase with frame numbers."
+            )
+
+    return ordered
 
 def _track_snapshot(
     tracked_objects: dict[int, dict],
@@ -39,6 +111,9 @@ def _track_snapshot(
     expected_classes: set[int],
     context_start_time: float,
     end_time: float,
+    start_frame: int,
+    end_frame: int,
+    start_time: float,
 ) -> list[dict[str, Any]]:
     track = tracked_objects.get(int(track_id))
     if not isinstance(track, dict):
@@ -59,7 +134,13 @@ def _track_snapshot(
             math.isfinite(value) for value in (timestamp, x, y, confidence, *box)
         ):
             continue
-        if timestamp < context_start_time or timestamp > end_time:
+        if frame > end_frame:
+            continue
+
+        if timestamp < start_time:
+            if frame >= start_frame:
+                continue
+        elif frame < start_frame:
             continue
         observations.append({
             "frame": frame,
@@ -70,8 +151,7 @@ def _track_snapshot(
             "confidence": confidence,
             "class_id": class_id,
         })
-    return sorted(observations, key=lambda point: (point["frame"], point["time_seconds"]))
-
+    return _normalize_observations(observations)
 
 def build_episode_inputs(
     episodes: list[dict],
@@ -83,10 +163,12 @@ def build_episode_inputs(
 ) -> list[dict[str, Any]]:
     """Build reproducible episode windows without changing pair-level events.
 
-    A one-second pre-episode interval is included when observations exist. A
-    snapshot is complete only when both tracks have at least two synchronized
-    observations; otherwise the lifecycle record is marked incomplete and no
-    diagnostic input snapshot is eligible for persistence.
+    A one-second pre-episode interval is included when observations exist.
+    Pre-context supports motion analysis but does not establish completeness.
+    A snapshot is complete only when both tracks have at least two distinct
+    synchronized timestamps within the actual episode boundaries; otherwise
+    the lifecycle record is marked incomplete and no diagnostic input
+    snapshot is eligible for persistence.
     """
     if source_analysis_version < 1:
         raise ValueError("Source analysis version must be positive.")
@@ -94,6 +176,8 @@ def build_episode_inputs(
         raise ValueError("Source model is required.")
     if not math.isfinite(pre_context_seconds) or pre_context_seconds < 0:
         raise ValueError("Pre-context duration must be finite and non-negative.")
+
+    roles = _role_assignments(tracked_objects)
 
     results = []
     for episode in episodes:
@@ -128,18 +212,67 @@ def build_episode_inputs(
             raise ValueError("Episode boundaries are invalid.")
 
         context_start_time = max(0.0, start_time - pre_context_seconds)
-        pedestrian = _track_snapshot(
-            tracked_objects, pedestrian_id, {0}, context_start_time, end_time
+        pedestrian_role = roles.get(pedestrian_id, {})
+        vehicle_role = roles.get(vehicle_id, {})
+
+        role_conflict = (
+            pedestrian_role.get("conflict", False)
+            or vehicle_role.get("conflict", False)
         )
-        vehicle = _track_snapshot(
-            tracked_objects, vehicle_id, {2, 3, 5, 7}, context_start_time, end_time
+
+        roles_valid = (
+            not role_conflict
+            and pedestrian_role.get("role") == "pedestrian"
+            and vehicle_role.get("role") == "vehicle"
         )
-        pedestrian_frames = {point["frame"] for point in pedestrian}
-        vehicle_frames = {point["frame"] for point in vehicle}
-        synchronized_count = len(pedestrian_frames & vehicle_frames)
+        evidence_error = False
+
+        try:
+            pedestrian = _track_snapshot(
+                tracked_objects,
+                pedestrian_id,
+                {0},
+                context_start_time,
+                end_time,
+                start_frame,
+                end_frame,
+                start_time,
+            )
+            vehicle = _track_snapshot(
+                tracked_objects,
+                vehicle_id,
+                {2, 3, 5, 7},
+                context_start_time,
+                end_time,
+                start_frame,
+                end_frame,
+                start_time,
+            )
+        except ValueError:
+            pedestrian = []
+            vehicle = []
+            evidence_error = True
+        pedestrian_episode_samples = {
+            (point["frame"], point["time_seconds"])
+            for point in pedestrian
+            if start_frame <= point["frame"] <= end_frame
+            and start_time <= point["time_seconds"] <= end_time
+        }
+        vehicle_episode_samples = {
+            (point["frame"], point["time_seconds"])
+            for point in vehicle
+            if start_frame <= point["frame"] <= end_frame
+            and start_time <= point["time_seconds"] <= end_time
+        }
+        synchronized_samples = (
+            pedestrian_episode_samples & vehicle_episode_samples
+        )
+        synchronized_count = len({
+            timestamp for _, timestamp in synchronized_samples
+        })
         complete = (
-            len(pedestrian) >= MIN_SYNCHRONIZED_OBSERVATIONS
-            and len(vehicle) >= MIN_SYNCHRONIZED_OBSERVATIONS
+            roles_valid
+            and not evidence_error
             and synchronized_count >= MIN_SYNCHRONIZED_OBSERVATIONS
         )
 
@@ -178,7 +311,16 @@ def build_episode_inputs(
         results.append({
             **fingerprint_payload,
             "completion_state": "COMPLETE" if complete else "INCOMPLETE",
-            "incomplete_reason": None if complete else "INSUFFICIENT_SYNCHRONIZED_TRACK_DATA",
+            "incomplete_reason": (
+                None if complete
+                else "CONFLICTING_ROLE_EVIDENCE"
+                if role_conflict
+                else "ROAD_USER_ROLE_UNCERTAIN"
+                if not roles_valid
+                else "INCONSISTENT_TRACK_OBSERVATIONS"
+                if evidence_error
+                else "INSUFFICIENT_SYNCHRONIZED_TRACK_DATA"
+            ),
             "input_fingerprint": _canonical_fingerprint(fingerprint_payload) if complete else None,
         })
     return results

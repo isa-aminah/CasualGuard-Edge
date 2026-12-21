@@ -12,6 +12,9 @@ import numpy as np
 from streamlit.testing.v1 import AppTest
 
 import video_library
+import video_library_postgres
+from app import database_lifecycle
+from app.interaction_identity import episode_identity, interaction_id
 from app.live_alerts import IncrementalRiskEvaluator
 from app.mqtt_manager import MQTTAlertWorker
 from app.video_processing import ANALYSIS_VERSION, MODEL_WEIGHTS, analyze_video
@@ -95,10 +98,25 @@ class StreamlitPageRenderTests(unittest.TestCase):
         # Empty repository results ensure rendering does not depend on or write
         # to the user's PostgreSQL records.
         with (
-            patch.object(video_library, "initialize_database", return_value=[]),
+            patch.object(
+                database_lifecycle,
+                "database_configuration_fingerprint",
+                return_value="mocked-test-configuration",
+            ),
+            patch.object(database_lifecycle, "initialize_database", return_value=[]),
             patch.object(video_library, "list_videos", return_value=[]),
             patch.object(video_library, "get_video", return_value=None),
             patch.object(video_library, "analysis_is_current", return_value=False),
+            patch.object(video_library, "get_causal_diagnostic_queue_summary", return_value={
+                "awaiting": 0, "running": 0, "complete": 0, "failed": 0,
+            }),
+            patch.object(video_library, "list_episodes_for_interaction", return_value=[]),
+            patch.object(video_library, "list_episode_assessment_explorer", return_value=[]),
+            patch.object(
+                video_library_postgres,
+                "_connect",
+                side_effect=AssertionError("unexpected database access in UI test"),
+            ),
             patch("app.mqtt_manager.MQTTManager", return_value=_OfflineMQTTManager()),
         ):
             app = AppTest.from_file(
@@ -127,11 +145,29 @@ class StreamlitPageRenderTests(unittest.TestCase):
             ))
             fixture_video = _video(snapshot_dir)
             patches = (
-                patch.object(video_library, "initialize_database", return_value=[]),
+                patch.object(
+                    database_lifecycle,
+                    "database_configuration_fingerprint",
+                    return_value="mocked-test-configuration",
+                ),
+                patch.object(database_lifecycle, "initialize_database", return_value=[]),
                 patch.object(video_library, "list_videos", return_value=[fixture_video]),
                 patch.object(video_library, "get_video", return_value=fixture_video),
                 patch.object(video_library, "analysis_is_current", return_value=True),
+                patch.object(video_library, "list_episodes_for_interaction", return_value=[]),
+                patch.object(video_library, "list_episode_assessment_explorer", return_value=[]),
+                patch.object(video_library, "get_episode_diagnostic_bundle", return_value={
+                    "job": None, "result": None, "scenarios": [],
+                }),
+                patch.object(video_library, "get_causal_diagnostic_queue_summary", return_value={
+                    "awaiting": 0, "running": 0, "complete": 0, "failed": 0,
+                }),
                 patch.object(video_library, "videos_directory", return_value=snapshot_dir),
+                patch.object(
+                    video_library_postgres,
+                    "_connect",
+                    side_effect=AssertionError("unexpected database access in UI test"),
+                ),
                 patch("app.video_views.render_video_pair", return_value=None),
                 patch("app.mqtt_manager.MQTTManager", return_value=_OfflineMQTTManager()),
             )
@@ -160,6 +196,152 @@ class StreamlitPageRenderTests(unittest.TestCase):
                         if page.name == "2_Video_Analysis.py":
                             page_text = " ".join(item.value for item in app.markdown)
                             self.assertIn("Interaction Event Explorer", page_text)
+            finally:
+                for replacement in reversed(patches):
+                    replacement.stop()
+
+    def test_inspected_event_and_matching_episode_persist_across_app_pages(self):
+        with tempfile.TemporaryDirectory(prefix="causalguard-selection-fixture-") as directory:
+            snapshot_dir = Path(directory)
+            fixture_video = _video(snapshot_dir)
+            video_id = fixture_video["video_id"]
+            events = []
+            episodes_by_pair = {}
+            for event_id, pedestrian_id, vehicle_id, frame, time_value, risk in (
+                ("EVENT-HIGH", 1, 2, 20, 0.1, 0.898),
+                ("EVENT-SELECTED", 3, 4, 40, 5.1, 0.562),
+            ):
+                pair_id = interaction_id(video_id, pedestrian_id, vehicle_id)
+                event = {
+                    **_event(),
+                    "event_id": event_id,
+                    "interaction_id": pair_id,
+                    "interaction": f"P{pedestrian_id:02d} - V{vehicle_id:02d}",
+                    "pedestrian_track_id": pedestrian_id,
+                    "vehicle_track_id": vehicle_id,
+                    "closest_frame": frame,
+                    "time": f"{time_value:.2f}",
+                    "time_seconds": time_value,
+                    "risk_score": risk,
+                    "pedestrian_path": [
+                        [time_value - 0.1, 0.0, 0.0],
+                        [time_value, 0.1, 0.0],
+                        [time_value + 0.1, 0.2, 0.0],
+                    ],
+                    "vehicle_path": [
+                        [time_value - 0.1, 2.0, 0.0],
+                        [time_value, 1.5, 0.0],
+                        [time_value + 0.1, 1.0, 0.0],
+                    ],
+                }
+                events.append(event)
+                episode_start = frame - 10
+                episodes_by_pair[pair_id] = [{
+                    "episode_id": episode_identity(pair_id, episode_start),
+                    "interaction_id": pair_id,
+                    "video_id": video_id,
+                    "pedestrian_track_id": pedestrian_id,
+                    "vehicle_track_id": vehicle_id,
+                    "start_frame": episode_start,
+                    "end_frame": frame + 10,
+                    "start_time_seconds": time_value - 1.0,
+                    "end_time_seconds": time_value + 1.0,
+                    "completion_state": "COMPLETE",
+                    "snapshot_id": None,
+                    "input_fingerprint": None,
+                    "source_analysis_version": 7,
+                    "source_model": MODEL_WEIGHTS,
+                }]
+            fixture_video["analysis"]["events"] = events
+
+            patches = (
+                patch.object(
+                    database_lifecycle,
+                    "database_configuration_fingerprint",
+                    return_value="mocked-selection-test-configuration",
+                ),
+                patch.object(database_lifecycle, "initialize_database", return_value=[]),
+                patch.object(video_library, "list_videos", return_value=[fixture_video]),
+                patch.object(video_library, "get_video", return_value=fixture_video),
+                patch.object(video_library, "analysis_is_current", return_value=True),
+                patch.object(
+                    video_library,
+                    "list_episodes_for_interaction",
+                    side_effect=lambda _video_id, pair_id: episodes_by_pair.get(pair_id, []),
+                ),
+                patch.object(video_library, "list_episode_assessment_explorer", return_value=[]),
+                patch.object(video_library, "get_episode_diagnostic_bundle", return_value={
+                    "job": None, "result": None, "scenarios": [],
+                }),
+                patch.object(video_library, "get_causal_diagnostic_queue_summary", return_value={
+                    "awaiting": 0, "running": 0, "complete": 0, "failed": 0,
+                }),
+                patch.object(video_library, "videos_directory", return_value=snapshot_dir),
+                patch.object(
+                    video_library_postgres,
+                    "_connect",
+                    side_effect=AssertionError("unexpected database access in UI test"),
+                ),
+                patch("app.video_views.render_video_pair", return_value=None),
+                patch("app.mqtt_manager.MQTTManager", return_value=_OfflineMQTTManager()),
+            )
+            for replacement in patches:
+                replacement.start()
+            try:
+                app = AppTest.from_file(
+                    str(PROJECT_ROOT / "app.py"), default_timeout=15
+                )
+                app.session_state["active_video_id"] = video_id
+                app.session_state["active_event_id"] = None
+                app.run()
+                self.assertEqual(len(app.exception), 0)
+                app.switch_page("app/pages/2_Video_Analysis.py").run()
+                inspect = next(
+                    button for button in app.button
+                    if button.key == f"inspect_{video_id}_EVENT-SELECTED"
+                )
+                inspect.click()
+                app.run()
+                self.assertEqual(len(app.exception), 0)
+                self.assertEqual(
+                    app.session_state[f"selected_event_video_analysis_{video_id}"],
+                    "EVENT-SELECTED",
+                )
+                self.assertEqual(
+                    app.session_state["active_event_id"],
+                    "EVENT-SELECTED",
+                    f"event widget value: {next(widget for widget in app.selectbox if widget.label == 'Select Event').value}; active video: {app.session_state.get('active_video_id')}",
+                )
+                self.assertEqual(
+                    app.session_state["active_interaction_id"],
+                    events[1]["interaction_id"],
+                )
+
+                app.switch_page("app/pages/3_Causal_Analysis.py").run()
+                self.assertEqual(len(app.exception), 0)
+                self.assertEqual(
+                    app.session_state["active_event_id"],
+                    "EVENT-SELECTED",
+                    f"event widget value: {next(widget for widget in app.selectbox if widget.label == 'Select Event').value}; active video: {app.session_state.get('active_video_id')}",
+                )
+                self.assertEqual(
+                    app.session_state["active_episode_id"],
+                    episodes_by_pair[events[1]["interaction_id"]][0]["episode_id"],
+                )
+
+                app.switch_page("app/pages/4_Counterfactual_Analysis.py").run()
+                self.assertEqual(len(app.exception), 0)
+                self.assertEqual(app.session_state["active_event_id"], "EVENT-SELECTED")
+                self.assertEqual(
+                    app.session_state["active_episode_id"],
+                    episodes_by_pair[events[1]["interaction_id"]][0]["episode_id"],
+                )
+                baseline = next(
+                    widget for widget in app.selectbox
+                    if widget.label == "Select baseline observation time"
+                )
+                self.assertEqual(baseline.options, ["5.000 s", "5.100 s"])
+                self.assertEqual(baseline.value, 5.1)
             finally:
                 for replacement in reversed(patches):
                     replacement.stop()

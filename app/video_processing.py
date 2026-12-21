@@ -28,7 +28,7 @@ except ImportError:
 MODEL_WEIGHTS = os.environ.get("CAUSALGUARD_YOLO_MODEL", "yolo26n.pt")
 TRACKED_CLASS_IDS = [PERSON_CLASS_ID, *sorted(VEHICLE_CLASS_IDS)]
 _TRACKING_LOCK = threading.Lock()
-ANALYSIS_VERSION = 6
+from app.versions import ANALYSIS_VERSION
 TTC_MAX_SECONDS = 3.0
 CPA_MAX_DISTANCE_PX = 80.0
 RISK_DISTANCE_SCALE_PX = 8.0
@@ -213,12 +213,12 @@ def _finalize_track_classifications(
     return person_tracks, vehicle_tracks
 
 
-def _velocity_at(
+def _velocity_samples(
     path: list[list[float]],
     index: int,
     window_seconds: float = 0.5,
-) -> tuple[float, float] | None:
-    """Fit local image-plane velocity around one synchronized track sample."""
+) -> list[list[float]]:
+    """Select observations for the existing local velocity fit."""
     timestamp = path[index][0]
     half_window = window_seconds / 2
     start = index
@@ -230,6 +230,16 @@ def _velocity_at(
     points = path[start:stop]
     if len(points) < 2:
         points = path[max(0, index - 1):min(len(path), index + 2)]
+    return points
+
+
+def _velocity_at(
+    path: list[list[float]],
+    index: int,
+    window_seconds: float = 0.5,
+) -> tuple[float, float] | None:
+    """Fit local image-plane velocity around one synchronized track sample."""
+    points = _velocity_samples(path, index, window_seconds)
     if len(points) < 2:
         return None
 
@@ -254,6 +264,9 @@ def calculate_cpa_metrics(
     *,
     candidate_frame_bounds: tuple[int, int] | None = None,
     fps: float | None = None,
+    eligible_only: bool = False,
+    minimum_risk_score: float | None = None,
+    candidate_times: set[float] | None = None,
 ) -> dict | None:
     """Calculate CPA, TTC, and risk from synchronized image-plane trajectories."""
     if candidate_frame_bounds is not None:
@@ -275,6 +288,10 @@ def calculate_cpa_metrics(
     vehicle_synced = [pair[1] for pair in synchronized]
     candidates = []
     for index, (pedestrian, vehicle) in enumerate(synchronized):
+        if candidate_times is not None:
+            if pedestrian[0] not in candidate_times:
+                continue
+
         if candidate_frame_bounds is not None:
             anchor_frame = round(pedestrian[0] * float(fps))
             if not first_frame <= anchor_frame <= last_frame:
@@ -329,9 +346,27 @@ def calculate_cpa_metrics(
             "risk_score": 0.5 * time_risk + 0.5 * distance_risk,
         })
 
+    if eligible_only:
+        candidates = [
+            candidate
+            for candidate in candidates
+            if qualifies_near_miss(candidate)
+        ]
+
+    if minimum_risk_score is not None:
+        candidates = [
+            candidate
+            for candidate in candidates
+            if candidate["risk_score"] >= minimum_risk_score
+        ]
+
     if not candidates:
         return None
-    return min(candidates, key=lambda item: (item["d_cpa"], item["t_cpa"]))
+
+    return min(
+        candidates,
+        key=lambda item: (item["d_cpa"], item["t_cpa"]),
+    )
 
 
 def _circle_occupancy_intervals(
@@ -844,7 +879,11 @@ def _build_interaction_events(
                 ]
                 for frame in common_frames
             ]
-            cpa = calculate_cpa_metrics(pedestrian_path_all, vehicle_path_all)
+            cpa = calculate_cpa_metrics(
+                pedestrian_path_all,
+                vehicle_path_all,
+                eligible_only=True,
+            )
             if cpa is None or not qualifies_near_miss(cpa):
                 continue
 
