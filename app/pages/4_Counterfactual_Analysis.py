@@ -19,9 +19,8 @@ from app.path_b_presentation import (
     counterfactual_statement,
     interactive_counterfactual_statement,
 )
-from app.video_views import render_video_pair
 from app.performance import measure_page
-from app.request_cache import begin_page_request, get_video_for_request
+from app.request_cache import begin_page_request
 from navigation import page_header
 import logging
 from app.counterfactual_engine import SimulationUnavailableError
@@ -295,60 +294,275 @@ def _render_saved_scenario_card(
         st.write(counterfactual_statement(record))
 
 
-def _render_persisted_episode_scenarios(episode: dict | None) -> None:
-    if episode is None:
-        st.info("No saved scenarios are available for this interaction.")
-        return
-    if episode.get("completion_state") != "COMPLETE" or episode.get("snapshot_id") is None:
-        st.info("Saved scenarios are unavailable for this episode.")
-        return
-    if episode.get("source_analysis_version") != SUPPORTED_SOURCE_ANALYSIS_VERSION:
-        st.info("This episode uses an older or incompatible analysis version. Reanalyse the video to generate current saved scenarios.")
+def _simple_scenario_sentence(
+    result: dict,
+    scenario: str,
+    value: float | tuple[float, float],
+) -> str:
+    """Explain the measured scenario outcome in plain language."""
+    baseline = result.get("baseline", {})
+    simulated = result.get("scenario", {})
+    baseline = baseline if isinstance(baseline, dict) else {}
+    simulated = simulated if isinstance(simulated, dict) else {}
+    baseline_cpa = baseline.get("cpa", {})
+    scenario_cpa = simulated.get("cpa", {})
+    baseline_cpa = baseline_cpa if isinstance(baseline_cpa, dict) else {}
+    scenario_cpa = scenario_cpa if isinstance(scenario_cpa, dict) else {}
+
+    before_distance = _finite_number(baseline_cpa.get("d_cpa"))
+    after_distance = _finite_number(scenario_cpa.get("d_cpa"))
+    before_risk = _interactive_risk_score(baseline_cpa)
+    after_risk = _interactive_risk_score(scenario_cpa)
+
+    if before_distance is None or after_distance is None:
+        return "The scenario was calculated, but there is not enough information to describe how the separation changed."
+
+    separation = (
+        "projected separation widened"
+        if after_distance > before_distance + 1e-6
+        else "projected separation became smaller"
+        if after_distance < before_distance - 1e-6
+        else "projected separation stayed about the same"
+    )
+    risk = (
+        "and estimated risk decreased."
+        if before_risk is not None and after_risk is not None and after_risk < before_risk - 1e-9
+        else "and estimated risk increased."
+        if before_risk is not None and after_risk is not None and after_risk > before_risk + 1e-9
+        else "and estimated risk stayed about the same."
+    )
+
+    if scenario == "Reduce vehicle speed":
+        description = f"With a {float(value):.0f}% reduction in vehicle movement, "
+    elif scenario == "Earlier braking":
+        description = "With earlier braking, "
+    else:
+        shift = float(value)
+        timing = "later" if shift > 0 else "earlier"
+        description = f"With the pedestrian crossing shifted {abs(shift):.1f} seconds {timing}, "
+
+    return description + separation + " " + risk
+
+
+def _render_persisted_episode_scenarios(
+    episode: dict | None,
+    event: dict | None = None,
+    selected_time: float | None = None,
+) -> None:
+    """Render three independent, live counterfactual scenario cards."""
+    st.markdown("## Scenario summaries")
+    st.caption(
+        "Adjust each scenario independently. Its risk values and explanation "
+        "recalculate from the selected interaction whenever its controls change."
+    )
+
+    if not isinstance(event, dict):
+        st.info("Select an interaction with recorded pedestrian and vehicle movement.")
         return
 
-    with st.expander(
-        "Saved episode scenarios",
-        expanded=False,
-        key="counterfactual_saved_scenarios_expander",
-        on_change="rerun",
-    ) as saved_scenarios_section:
-        if not saved_scenarios_section.open:
-            return
-        st.markdown("## Saved episode scenario summaries")
-        records_by_name = {}
-        bundle = get_episode_diagnostic_bundle(
-            episode["snapshot_id"],
-            diagnostic_version=DEFAULT_DIAGNOSTIC_VERSION,
-            model_version=MODEL_VERSION,
-            scenario_version=SCENARIO_VERSION,
-            scenario_names=tuple(name for name, _ in _SAVED_SCENARIOS),
+    pedestrian_path = _valid_path(event.get("pedestrian_path"))
+    vehicle_path = _valid_path(event.get("vehicle_path"))
+    if selected_time is None:
+        selected_time = _finite_number(event.get("time_seconds"))
+    if selected_time is None and pedestrian_path:
+        selected_time = pedestrian_path[0][0]
+    if selected_time is None:
+        st.info("A baseline observation time is unavailable for this interaction.")
+        return
+
+    baseline_pedestrian, baseline_vehicle = _synchronized_paths(event, selected_time)
+    if len(baseline_pedestrian) < 2 or len(baseline_vehicle) < 2:
+        st.info("There are not enough recorded movement samples to calculate these scenarios.")
+        return
+
+    # Include the selected event and baseline timestamp in widget keys so values
+    # remain independent per interaction and reset when the observation changes.
+    widget_scope = hashlib.sha1(
+        f"{event.get('interaction_id', '')}|{event.get('time_seconds', '')}|{selected_time}".encode("utf-8")
+    ).hexdigest()[:12]
+
+    baseline_times = [point[0] for point in baseline_pedestrian]
+    has_motion = _has_vehicle_motion(baseline_vehicle)
+    speed_estimate = max(
+        (
+            speed
+            for timestamp in baseline_times
+            if (speed := _path_speed(baseline_vehicle, timestamp)) is not None
+        ),
+        default=1.0,
+    )
+    max_deceleration = max(1.0, math.ceil(speed_estimate * 20.0) / 10.0)
+
+    # Card 1: speed reduction
+    with st.container(border=True):
+        st.markdown("### Reduced vehicle speed")
+        speed_key = f"cf_cards_{widget_scope}_speed"
+        speed_reduction = st.slider(
+            "Vehicle movement reduction (%)",
+            min_value=0,
+            max_value=80,
+            value=int(st.session_state.get(speed_key, 20)),
+            step=5,
+            key=speed_key,
         )
-        job = bundle["job"]
-        if job and job.get("status") == "COMPLETE":
-            persisted = bundle["result"]
-            result_data = (
-                persisted.get("result_data")
-                if isinstance(persisted, dict) else None
+        st.caption(f"Vehicle movement reduction: {speed_reduction}%")
+        try:
+            result = _simulate(
+                event, "Reduce vehicle speed", float(speed_reduction), selected_time
             )
-            if (
-                isinstance(result_data, dict)
-                and result_data.get("model_version") == MODEL_VERSION
-            ):
-                records = bundle["scenarios"]
-                for record in records:
-                    if (
-                        isinstance(record, dict)
-                        and record.get("scenario_version") == SCENARIO_VERSION
-                        and record.get("model_version") == MODEL_VERSION
-                        and record.get("scenario_name") in dict(_SAVED_SCENARIOS)
-                    ):
-                        records_by_name[record["scenario_name"]] = record
+            baseline = result.get("baseline", {})
+            simulated = result.get("scenario", {})
+            baseline_risk = _interactive_risk_score(
+                baseline.get("cpa") if isinstance(baseline, dict) else None
+            )
+            scenario_risk = _interactive_risk_score(
+                simulated.get("cpa") if isinstance(simulated, dict) else None
+            )
+            delta = scenario_risk - baseline_risk if baseline_risk is not None and scenario_risk is not None else None
+            cols = st.columns(3, gap="small")
+            cols[0].metric("Baseline risk", _metric_value(baseline_risk, precision=3))
+            cols[1].metric("Scenario risk", _metric_value(scenario_risk, precision=3))
+            cols[2].metric("Risk score change", f"{delta:+.3f}" if delta is not None else "Unavailable")
+            st.write(_simple_scenario_sentence(result, "Reduce vehicle speed", float(speed_reduction)))
+        except (SimulationUnavailableError, TypeError, ValueError, KeyError):
+            st.info("This speed scenario cannot be calculated from the available recorded movement.")
 
-        for scenario_name, label in _SAVED_SCENARIOS:
-            _render_saved_scenario_card(
-                label,
-                records_by_name.get(scenario_name),
+    # Card 2: braking delay and deceleration are independently adjustable.
+    with st.container(border=True):
+        st.markdown("### Earlier braking")
+        if not has_motion:
+            st.info("This recording does not show enough vehicle movement to model braking.")
+        else:
+            delay_options = _supported_braking_delays(selected_time, baseline_vehicle)
+            if delay_options:
+                delay_key = f"cf_cards_{widget_scope}_brake_delay"
+                if len(delay_options) > 1:
+                    delay_default = min(
+                        delay_options,
+                        key=lambda item: abs(item - float(st.session_state.get(delay_key, 0.0))),
+                    )
+                    brake_delay = st.slider(
+                        "Braking delay after observation (seconds)",
+                        min_value=float(delay_options[0]),
+                        max_value=float(delay_options[-1]),
+                        value=float(delay_default),
+                        step=INTERVENTION_STEP_SECONDS,
+                        key=delay_key,
+                        format="%.1f",
+                    )
+                else:
+                    # Streamlit sliders require min_value < max_value.
+                    # With only one supported delay, keep it fixed at that
+                    # valid value and leave braking strength adjustable.
+                    brake_delay = float(delay_options[0])
+                    st.caption(
+                        f"Only a {brake_delay:.1f}-second braking delay is supported "
+                        "by the remaining recorded observations."
+                    )
+                decel_key = f"cf_cards_{widget_scope}_deceleration"
+                decel_default = min(
+                    max(float(st.session_state.get(decel_key, 2.0)), 0.0),
+                    float(max_deceleration),
+                )
+                deceleration = st.slider(
+                    "Braking strength (image-plane px/s²)",
+                    min_value=0.0,
+                    max_value=float(max_deceleration),
+                    value=decel_default,
+                    step=INTERVENTION_STEP_SECONDS,
+                    key=decel_key,
+                    format="%.1f",
+                )
+                st.caption(
+                    f"Braking begins {brake_delay:.1f} seconds after the selected observation."
+                )
+                try:
+                    result = _simulate(
+                        event, "Earlier braking", (brake_delay, deceleration), selected_time
+                    )
+                    baseline = result.get("baseline", {})
+                    simulated = result.get("scenario", {})
+                    baseline_risk = _interactive_risk_score(
+                        baseline.get("cpa") if isinstance(baseline, dict) else None
+                    )
+                    scenario_risk = _interactive_risk_score(
+                        simulated.get("cpa") if isinstance(simulated, dict) else None
+                    )
+                    delta = scenario_risk - baseline_risk if baseline_risk is not None and scenario_risk is not None else None
+                    cols = st.columns(3, gap="small")
+                    cols[0].metric("Baseline risk", _metric_value(baseline_risk, precision=3))
+                    cols[1].metric("Scenario risk", _metric_value(scenario_risk, precision=3))
+                    cols[2].metric("Risk score change", f"{delta:+.3f}" if delta is not None else "Unavailable")
+                    st.write(_simple_scenario_sentence(result, "Earlier braking", (brake_delay, deceleration)))
+                except (SimulationUnavailableError, TypeError, ValueError, KeyError):
+                    st.info(
+                        "This braking setting cannot be tested with the available movement samples. "
+                        "Try a shorter delay or lower braking strength."
+                    )
+            else:
+                st.info("The recording is too short after this observation to test braking.")
+
+    # Card 3: only permit time shifts with full recorded trajectory coverage.
+    with st.container(border=True):
+        st.markdown("### Alternative pedestrian crossing time")
+        supported_shifts = _supported_pedestrian_shifts(
+            pedestrian_path, baseline_times
+        )
+        if not supported_shifts or min(supported_shifts) == max(supported_shifts):
+            st.info(
+                "The recording does not contain enough movement before or after "
+                "this observation to test a different crossing time."
             )
+        else:
+            shift_key = f"cf_cards_{widget_scope}_pedestrian_shift"
+            shift_default = min(
+                supported_shifts,
+                key=lambda item: abs(item - float(st.session_state.get(shift_key, 0.0))),
+            )
+            shift_min = float(min(supported_shifts))
+            shift_max = float(max(supported_shifts))
+            pedestrian_shift = st.slider(
+                "Shift pedestrian crossing time (seconds)",
+                min_value=shift_min,
+                max_value=shift_max,
+                value=float(shift_default),
+                step=INTERVENTION_STEP_SECONDS,
+                key=shift_key,
+                format="%.1f",
+                help="Negative values move the crossing earlier; positive values move it later.",
+            )
+            direction = "later" if pedestrian_shift > 0 else "earlier" if pedestrian_shift < 0 else "no time change"
+            st.caption(
+                f"Pedestrian crossing time: {abs(pedestrian_shift):.1f} seconds {direction}"
+                if pedestrian_shift != 0 else "Pedestrian crossing time: unchanged"
+            )
+            try:
+                result = _simulate(
+                    event, "Alternative pedestrian timing", pedestrian_shift, selected_time
+                )
+                baseline = result.get("baseline", {})
+                simulated = result.get("scenario", {})
+                baseline_risk = _interactive_risk_score(
+                    baseline.get("cpa") if isinstance(baseline, dict) else None
+                )
+                scenario_risk = _interactive_risk_score(
+                    simulated.get("cpa") if isinstance(simulated, dict) else None
+                )
+                delta = scenario_risk - baseline_risk if baseline_risk is not None and scenario_risk is not None else None
+                cols = st.columns(3, gap="small")
+                cols[0].metric("Baseline risk", _metric_value(baseline_risk, precision=3))
+                cols[1].metric("Scenario risk", _metric_value(scenario_risk, precision=3))
+                cols[2].metric("Risk score change", f"{delta:+.3f}" if delta is not None else "Unavailable")
+                st.write(
+                    _simple_scenario_sentence(
+                        result, "Alternative pedestrian timing", pedestrian_shift
+                    )
+                )
+            except (SimulationUnavailableError, TypeError, ValueError, KeyError):
+                st.info(
+                    "This crossing-time setting cannot be tested with the available recorded movement. "
+                    "Choose a smaller time shift."
+                )
 
 
 def _select_episode(
@@ -531,18 +745,6 @@ def _render_risk_cards(result: dict | None) -> None:
     st.caption("ΔR = Rscenario − Rbaseline. Negative values indicate lower rule-based risk; positive values indicate higher risk.")
 
 
-def _render_video_section(selected_video: dict | None) -> None:
-    with st.expander(
-        "Original and tracked video",
-        expanded=False,
-        key="counterfactual_video_expander",
-        on_change="rerun",
-    ) as video_section:
-        if video_section.open:
-            if selected_video:
-                render_video_pair(selected_video)
-            else:
-                st.info("No video is selected.")
 
 
 @measure_page("page.counterfactual_analysis")
@@ -557,7 +759,6 @@ def render() -> None:
     video_id = get_active_video()
     episode = _select_episode(video_id, event_id, event)
 
-    selected_video = get_video_for_request(video_id)
     pedestrian_path = _valid_path(event.get("pedestrian_path"))
     vehicle_path = _valid_path(event.get("vehicle_path"))
     shared_times = sorted(
@@ -568,9 +769,8 @@ def render() -> None:
     st.caption(
         "Interactive simulations use the selected interaction's "
         "recorded trajectories from the chosen baseline observation. "
-        "Saved episode scenarios use the selected episode's observation "
-        "window and stored intervention parameters. Their risk scores "
-        "may therefore differ."
+        "Each scenario card below has independent controls and recalculates "
+        "its own result from the selected interaction."
     )
     if len(shared_times) < 2:
         st.warning(
@@ -578,7 +778,6 @@ def render() -> None:
             "an interactive comparison cannot be calculated."
         )
         _render_persisted_episode_scenarios(episode)
-        _render_video_section(selected_video)
         return
 
     # The final observation has no subsequent sample to simulate.
@@ -615,7 +814,6 @@ def render() -> None:
                 "observations; interactive scenarios are unavailable."
             )
             _render_persisted_episode_scenarios(episode)
-            _render_video_section(selected_video)
             return
         baseline_times = [point[0] for point in baseline_pedestrian]
         if reset_col.button(
@@ -812,8 +1010,7 @@ def render() -> None:
             "- Risk-score changes are not collision probabilities or proof of collision avoidance."
         )
 
-    _render_persisted_episode_scenarios(episode)
-    _render_video_section(selected_video)
+    _render_persisted_episode_scenarios(episode, event, selected_time)
 
 
 if __name__ == "__main__":
