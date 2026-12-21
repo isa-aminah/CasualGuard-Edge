@@ -21,7 +21,7 @@ CONTROL_TOPIC = "causalguard/device/control"
 
 HEARTBEAT_TIMEOUT = 15
 
-RISK_LEVELS = {"SAFE", "MEDIUM", "HIGH"}
+RISK_LEVELS = {"SAFE", "LOW", "MEDIUM", "HIGH"}
 
 
 class MQTTAlertWorker:
@@ -203,12 +203,29 @@ class MQTTManager:
         return True
 
     def enqueue_alert(self, alert):
-        """Submit a pre-claimed delivery; False means the bounded queue is full."""
+        """Submit an alert using the delivery ID created by the caller."""
+        alert = dict(alert)
+
+        required_fields = {
+            "event_id",
+            "video_id",
+            "interaction_id",
+            "episode_id",
+            "risk_level",
+            "risk_score",
+            "source",
+        }
+
+        if not required_fields.issubset(alert):
+            raise ValueError("MQTT alert is missing required fields.")
+
+        alert["event_id"] = str(alert["event_id"])
+
         return self.alert_worker.submit(alert)
 
     def _publish_queued_alert(self, alert, timeout):
         sent = self.publish_alert(
-            event_id=alert["episode_id"],
+            event_id=alert["event_id"],
             interaction_id=alert["interaction_id"],
             episode_id=alert["episode_id"],
             risk_level=alert["risk_level"],
@@ -218,6 +235,7 @@ class MQTTManager:
             d_cpa=alert.get("d_cpa"),
             timeout=timeout,
         )
+
         alert["last_error"] = self.last_error
         return sent
 
@@ -225,7 +243,10 @@ class MQTTManager:
     def _record_queued_attempt(alert):
         from video_library import record_mqtt_delivery_attempt
 
-        record_mqtt_delivery_attempt(alert["video_id"], alert["episode_id"])
+        record_mqtt_delivery_attempt(
+            alert["video_id"],
+            alert["event_id"],
+        )
 
     @staticmethod
     def _record_queued_result(alert, status, error):
@@ -233,7 +254,7 @@ class MQTTManager:
 
         record_mqtt_delivery(
             alert["video_id"],
-            alert["episode_id"],
+            alert["event_id"],
             alert["risk_level"],
             status,
             interaction_id=alert["interaction_id"],
@@ -313,7 +334,7 @@ class MQTTManager:
 
         level = str(risk_level).upper()
 
-        if level not in {"MEDIUM", "HIGH"}:
+        if level not in {"SAFE", "LOW", "MEDIUM", "HIGH"}:
             raise ValueError(f"Unsupported hardware alert level: {level}")
 
         payload = {

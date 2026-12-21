@@ -650,19 +650,49 @@ def _render_causal_reasoning(diagnostic: dict, episode: dict | None) -> None:
             st.rerun()
 
 
-def _render_key_evidence(result: dict | None) -> None:
+
+def _render_key_evidence(
+    event: dict,
+    result: dict | None,
+) -> None:
     baseline = _baseline_metrics(result)
     derived = result.get("derived_factors", {}) if isinstance(result, dict) else {}
-    closing_rate = baseline.get("closing_rate_px_per_second")
+
+    def event_or_episode(event_key: str, episode_key: str):
+        value = _finite_number(event.get(event_key))
+        if value is not None:
+            return value
+
+        value = _finite_number(baseline.get(episode_key))
+        if value is not None:
+            return value
+
+        return None
+
+    closing_rate = event_or_episode(
+        "closing_rate", "closing_rate_px_per_second"
+    )
+
     if closing_rate is None and isinstance(derived, dict):
-        closing_rate = derived.get("closing_rate_px_per_second")
+        closing_rate = _finite_number(
+            derived.get("closing_rate_px_per_second")
+        )
+
     metric_specs = (
-        ("Estimated time to collision (TTC)", baseline.get("ttc_seconds"), 2, " s"),
-        ("Estimated time to closest approach (tCPA)", baseline.get("t_cpa_seconds"), 2, " s"),
-        ("Projected closest separation (dCPA)", baseline.get("d_cpa_px"), 1, " px"),
+        ("Estimated time to collision (TTC)",
+         event_or_episode("ttc", "ttc_seconds"), 2, " s"),
+
+        ("Estimated time to closest approach (tCPA)",
+         event_or_episode("t_cpa", "t_cpa_seconds"), 2, " s"),
+
+        ("Projected closest separation (dCPA)",
+         event_or_episode("d_cpa", "d_cpa_px"), 1, " px"),
+
         ("Relative closing rate", closing_rate, 1, " px/s"),
     )
+
     st.markdown("## Key supporting evidence")
+
     for row_start in (0, 2):
         columns = st.columns(2, gap="medium")
         for column, (label, value, precision, unit) in zip(
@@ -670,7 +700,12 @@ def _render_key_evidence(result: dict | None) -> None:
         ):
             with column:
                 st.metric(label, _metric_text(value, precision, unit))
-    st.caption("Image-plane estimates; risk score is not a collision probability.")
+
+    st.caption(
+        "Event-level values are preferred; episode diagnostic values "
+        "are used only when event-level values are unavailable. "
+        "Image-plane estimates; risk score is not a collision probability."
+    )
 
 
 def _render_technical_sections(
@@ -787,7 +822,7 @@ def render() -> None:
     diagnostic = _load_episode_diagnostic(episode)
     _render_selected_interaction(event, diagnostic)
     _render_causal_reasoning(diagnostic, episode)
-    _render_key_evidence(diagnostic.get("result"))
+    _render_key_evidence(event, diagnostic.get("result"))
 
     st.markdown("## Proposed causal structure")
     with st.container(border=True):

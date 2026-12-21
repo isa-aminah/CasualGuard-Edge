@@ -1,4 +1,5 @@
 """Upload, save, review, and run YOLO + ByteTrack on video clips."""
+import uuid
 
 from html import escape
 
@@ -220,7 +221,15 @@ def render() -> None:
 
                         # Generate a unique alert ID
                         interaction_key = warning["interaction_id"]
-                        event_id = warning["episode_id"]
+                        episode_id = warning["episode_id"]
+
+                        # Generate a unique ID for every individual MQTT alert.
+                        event_id = uuid.uuid4().hex
+                        risk_level = str(warning["risk_level"]).upper()
+
+                        # Keep SAFE compatible with the database risk-level values.
+                        if risk_level == "SAFE":
+                            risk_level = "LOW"
 
                         mqtt_message = "MQTT: Not sent"
 
@@ -230,16 +239,17 @@ def render() -> None:
                                 claimed = claim_mqtt_delivery(
                                     selected_video_id,
                                     event_id,
-                                    warning["risk_level"].upper(),
+                                    risk_level,
                                     interaction_id=interaction_key,
-                                    episode_id=event_id,
+                                    episode_id=episode_id,
                                 )
                                 if claimed:
                                     queued = mqtt_manager.enqueue_alert({
+                                        "event_id": event_id,
                                         "video_id": selected_video_id,
                                         "interaction_id": interaction_key,
-                                        "episode_id": event_id,
-                                        "risk_level": warning["risk_level"].upper(),
+                                        "episode_id": episode_id,
+                                        "risk_level": risk_level,
                                         "risk_score": warning["risk_score"],
                                         "source": f"video:{selected_video_id}",
                                         "t_cpa": warning.get("t_cpa"),
@@ -252,12 +262,14 @@ def render() -> None:
                                         )
                                     else:
                                         record_mqtt_delivery(
-                                            selected_video_id, event_id,
-                                            warning["risk_level"].upper(), "FAILED",
-                                            interaction_id=interaction_key,
-                                            episode_id=event_id,
-                                            last_error="MQTT alert queue is full or stopping.",
-                                        )
+                                        selected_video_id,
+                                        event_id,
+                                        risk_level,
+                                        "FAILED",
+                                        interaction_id=interaction_key,
+                                        episode_id=episode_id,
+                                        last_error="MQTT alert queue is full or stopping.",
+                                    )
                                         mqtt_message = "MQTT: Queue unavailable; retry on analysis rerun"
                                 else:
                                     delivery = get_mqtt_delivery(selected_video_id, event_id)

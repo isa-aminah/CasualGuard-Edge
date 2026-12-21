@@ -409,14 +409,28 @@ def _connect() -> Iterator[psycopg.Connection]:
                 try:
                     yield connection
                 except psycopg.Error as exc:
+                    print(
+                        f"[POSTGRES DEBUG] SQLSTATE={exc.sqlstate}",
+                        flush=True,
+                    )
+                    print(
+                        f"[POSTGRES DEBUG] ERROR={exc}",
+                        flush=True,
+                    )
                     raise VideoLibraryError(
-                        "PostgreSQL operation failed. Check database integrity and "
-                        "constraints; no SQLite fallback was attempted."
+                        f"PostgreSQL operation failed: {exc}"
                     ) from exc
         except psycopg.Error as exc:
+            print(
+                f"[POSTGRES DEBUG] SQLSTATE={exc.sqlstate}",
+                flush=True,
+            )
+            print(
+                f"[POSTGRES DEBUG] ERROR={exc}",
+                flush=True,
+            )
             raise VideoLibraryError(
-                "PostgreSQL operation failed. Check database integrity and "
-                "constraints; no SQLite fallback was attempted."
+                f"PostgreSQL operation failed: {exc}"
             ) from exc
     finally:
         try:
@@ -2399,12 +2413,12 @@ def record_mqtt_delivery(
     """Update a delivery row; PUBLISHED means broker QoS acknowledgement only."""
     if not video_id or not event_id:
         raise VideoLibraryError("Video ID and event ID are required.")
-    if risk_level not in {"MEDIUM", "HIGH"}:
-        raise VideoLibraryError("Hardware risk level must be MEDIUM or HIGH.")
+    if risk_level not in {"LOW", "MEDIUM", "HIGH"}:
+        raise VideoLibraryError(
+            "Hardware risk level must be LOW, MEDIUM, or HIGH."
+        )
     if delivery_status not in {"PENDING", "PUBLISHED", "FAILED"}:
         raise VideoLibraryError("Invalid MQTT delivery status.")
-    if episode_id and event_id != episode_id:
-        raise VideoLibraryError("Episode delivery event ID must equal its episode ID.")
 
     now = datetime.now(timezone.utc)
     published_at = now if delivery_status == "PUBLISHED" else None
@@ -2473,12 +2487,13 @@ def claim_mqtt_delivery(
     """
     if not video_id or not event_id:
         raise VideoLibraryError("Video ID and event ID are required.")
-    if risk_level not in {"MEDIUM", "HIGH"}:
-        raise VideoLibraryError("Hardware risk level must be MEDIUM or HIGH.")
+    if risk_level not in {"LOW", "MEDIUM", "HIGH"}:
+        raise VideoLibraryError(
+            "Hardware risk level must be LOW, MEDIUM, or HIGH."
+        )
     if not isinstance(stale_after_seconds, int) or stale_after_seconds < 1:
         raise VideoLibraryError("Stale timeout must be at least one second.")
-    if episode_id and event_id != episode_id:
-        raise VideoLibraryError("Episode delivery event ID must equal its episode ID.")
+
 
     now = datetime.now(timezone.utc)
     stale_before = now - timedelta(seconds=stale_after_seconds)

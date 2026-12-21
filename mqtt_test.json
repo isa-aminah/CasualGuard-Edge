@@ -1,0 +1,11 @@
+{
+  "event_id": "manual-test-008",
+  "interaction_id": "test-interaction",
+  "episode_id": "test-episode",
+  "delivery_acknowledgement": "BROKER_QOS1_ONLY",
+  "risk_level": "LOW",
+  "risk_score": 0.1,
+  "source": "manual-test",
+  "t_cpa": 1.2,
+  "d_cpa": 20.0
+}
