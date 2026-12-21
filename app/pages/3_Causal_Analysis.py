@@ -588,24 +588,9 @@ def _render_selected_interaction(
     episode_risk_level = str(baseline.get("risk_level") or "Unavailable")
     timestamp = event.get("time", "Unavailable")
 
-    with st.container(border=True):
-        st.markdown("### Selected interaction")
-        st.markdown(
-            f"**Pedestrian:** {escape(str(event.get('pedestrian_track_id', 'Unavailable')))}"
-            f" &nbsp;&nbsp; **Vehicle:** {escape(str(event.get('vehicle_track_id', 'Unavailable')))}"
-            f" &nbsp;&nbsp; **Event timestamp:** {escape(str(timestamp))} s",
-            unsafe_allow_html=True,
-        )
-        episode_col, event_col = st.columns(2, gap="medium")
-        with episode_col:
-            st.metric("Episode diagnostic risk score", episode_risk_score)
-            st.caption(f"Episode diagnostic classification: {episode_risk_level}")
-        with event_col:
-            st.metric("Event-level risk score", event_risk_score)
-            st.caption(f"Event-level classification: {event_risk_level}")
-        st.caption(
-            "These are separately persisted rule-based scores; each classification belongs only to its own score."
-        )
+    st.caption(
+        "These are separately persisted rule-based scores; each classification belongs only to its own score."
+    )
 
 
 def _render_causal_reasoning(diagnostic: dict, episode: dict | None) -> None:
