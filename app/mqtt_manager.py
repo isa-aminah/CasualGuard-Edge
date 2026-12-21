@@ -10,10 +10,32 @@ import time
 from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
+import streamlit as st
 
 
-MQTT_HOST = os.getenv("CAUSALGUARD_MQTT_HOST", "127.0.0.1")
-MQTT_PORT = int(os.getenv("CAUSALGUARD_MQTT_PORT", "1883"))
+def get_mqtt_settings():
+    try:
+        config = st.secrets.get("mqtt", {})
+    except Exception:
+        config = {}
+
+    host = config.get("host") or os.getenv(
+        "CAUSALGUARD_MQTT_HOST", "127.0.0.1"
+    )
+    port = int(config.get("port") or os.getenv(
+        "CAUSALGUARD_MQTT_PORT", "1883"
+    ))
+    username = config.get("username") or os.getenv(
+        "CAUSALGUARD_MQTT_USERNAME"
+    )
+    password = config.get("password") or os.getenv(
+        "CAUSALGUARD_MQTT_PASSWORD"
+    )
+
+    return host, port, username, password
+
+
+MQTT_HOST, MQTT_PORT, MQTT_USERNAME, MQTT_PASSWORD = get_mqtt_settings()
 
 ALERT_TOPIC = "causalguard/alerts"
 STATUS_TOPIC = "causalguard/device/status"
@@ -151,6 +173,11 @@ class MQTTManager:
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             client_id="causalguard_dashboard",
         )
+        if MQTT_USERNAME and MQTT_PASSWORD:
+            self.client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+
+        if MQTT_PORT == 8883:
+            self.client.tls_set()
 
         self.lock = threading.RLock()
         self.connected = False
