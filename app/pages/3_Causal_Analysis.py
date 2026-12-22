@@ -44,9 +44,9 @@ def _render_causal_page_style() -> None:
         """
         <style>
         .cg-section-kicker {color:#55d6c2;font-size:.72rem;font-weight:800;letter-spacing:.13em;text-transform:uppercase;margin-bottom:.35rem}
-        .cg-panel {background:linear-gradient(135deg,rgba(18,35,55,.96),rgba(12,25,42,.96));border:1px solid rgba(117,151,184,.24);border-radius:15px;padding:20px 22px;margin:8px 0 16px}
-        .cg-panel h3 {margin:0 0 9px;color:#f4f8fc;font-size:1.12rem}
-        .cg-panel p {color:#c7d5e4;margin:0;line-height:1.55}
+        .cg-panel {background:linear-gradient(135deg,#0b2b32 0%,#0a2630 100%);border:1px solid rgba(53,190,174,.62);border-radius:15px;padding:18px 20px;margin:8px 0 16px;box-shadow:inset 0 1px 0 rgba(255,255,255,.025)}
+        .cg-panel h3 {margin:0 0 9px;color:#55d6c2;font-size:.72rem;font-weight:850;letter-spacing:.13em;text-transform:uppercase}
+        .cg-panel p {color:#f1f6fb;font-size:1rem;font-weight:700;margin:0;line-height:1.55}
         .cg-flow {display:grid;grid-template-columns:1fr 30px 1fr 30px 1fr 30px 1fr;align-items:stretch;gap:7px;margin:14px 0 8px}
         .cg-flow-card {min-height:142px;padding:15px 13px;border-radius:12px;background:#101f32;border:1px solid #29435d}
         .cg-flow-step {color:#55d6c2;font-size:.68rem;font-weight:800;letter-spacing:.1em;margin-bottom:10px}
